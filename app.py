@@ -2768,13 +2768,13 @@ if current_page == "admin":
         all_lst_adm = get_listings()
         all_bk_adm = get_bookings()
         all_rep_adm = get_reports()
-
                 with get_connection() as conn:
             all_users_adm = [
                 dict(r) for r in conn.execute(
                     "SELECT id, full_name, email, phone, role, city, business_category, organization_name, reward_coins, created_at FROM users ORDER BY id DESC"
                 ).fetchall()
             ]
+
         st.markdown(f"#### 👥 All Registered Users & Owners ({len(all_users_adm)} Total)")
         if all_users_adm:
             df_users = pd.DataFrame(all_users_adm)
