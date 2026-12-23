@@ -429,20 +429,33 @@ def validate_real_email(email: str) -> tuple[bool, str]:
 
 
 def send_email_message(receiver_email: str, subject: str, body: str) -> tuple[bool, str]:
-    if SENDER_GMAIL == "your_nearnest_email@gmail.com" or not SENDER_APP_PASSWORD.strip():
+    sender = SENDER_GMAIL.strip()
+    app_pw = SENDER_APP_PASSWORD.replace(" ", "").strip()
+    if not sender or sender == "your_nearnest_email@gmail.com" or not app_pw:
         return False, "SMTP_NOT_CONFIGURED"
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = f"NearNest <{sender}>"
+    msg["To"] = receiver_email.strip()
+    msg.set_content(body)
+
     try:
-        msg = EmailMessage()
-        msg["Subject"] = subject
-        msg["From"] = f"NearNest <{SENDER_GMAIL}>"
-        msg["To"] = receiver_email
-        msg.set_content(body)
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as smtp:
-            smtp.login(SENDER_GMAIL, SENDER_APP_PASSWORD.replace(" ", ""))
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=12) as smtp:
+            smtp.ehlo()
+            smtp.starttls()
+            smtp.ehlo()
+            smtp.login(sender, app_pw)
             smtp.send_message(msg)
         return True, "Email sent successfully."
-    except Exception as err:
-        return False, f"Failed to send email: {err}"
+    except Exception:
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12) as smtp:
+                smtp.login(sender, app_pw)
+                smtp.send_message(msg)
+            return True, "Email sent successfully."
+        except Exception as err:
+            return False, f"Could not send email ({err}). Check SENDER_GMAIL & SENDER_APP_PASSWORD in Secrets."
 
 
 def send_otp_to_gmail(receiver_email: str, otp_code: str, user_name: str, purpose: str = "Verification") -> tuple[bool, str]:
@@ -2233,6 +2246,30 @@ st.markdown(
         .nn-nav-link.active { color: #0F172A !important; font-weight: 800; }
         .nn-nav-link.active svg { stroke: #0F172A; stroke-width: 2.3; }
         .nn-nav-link.active::before { content: ""; position: absolute; top: 0; width: 36px; height: 3px; background: #0F172A; border-radius: 0 0 4px 4px; }
+   /* Readable alert boxes & password eye icon on dark-mode phones */
+        [data-testid="stAlert"] {
+            background-color: #FEF2F2 !important;
+            border: 1.5px solid #FECACA !important;
+            border-radius: 12px !important;
+        }
+        [data-testid="stAlert"] p, [data-testid="stAlert"] div {
+            color: #7F1D1D !important;
+            font-weight: 600 !important;
+        }
+        [data-baseweb="input"] button {
+            background-color: #F1F5F9 !important;
+            color: #0F172A !important;
+        }
+
+        /* Move Streamlit floating badge above the 62px bottom navigation bar */
+        [data-testid="manage-app-button"],
+        [class*="viewerBadge"],
+        [class*="StatusWidget"] {
+            bottom: 70px !important;
+            right: 10px !important;
+            transform: scale(0.85);
+            z-index: 999998 !important;
+        }
     </style>
     """,
     unsafe_allow_html=True,
