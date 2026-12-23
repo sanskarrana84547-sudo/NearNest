@@ -47,6 +47,7 @@ BREVO_API_KEY = get_secret("BREVO_API_KEY", "")
 SUPPORT_WHATSAPP_NUMBER = "+91 7644829851"
 SUPPORT_WHATSAPP_DIGITS = "917644829851"
 SUPPORT_EMAIL = "ethosweb6@gmail.com"
+UNLIMITED_ACCESS_EMAILS = {"ethosweb6@gmail.com"}
 
 COINS_REWARD_TARGET = 10000
 COINS_REWARD_DISCOUNT_PCT = 15
@@ -299,7 +300,7 @@ def render_dp_studio(current_dp: str, key_prefix: str) -> str:
     return dp_src
 
 
-# ==================== DATABASE (SUPPORTS 1 GMAIL = 1 CUSTOMER + 1 OWNER) ====================
+# ==================== DATABASE (1 GMAIL = 1 CUSTOMER + 1 OWNER, UNLIMITED FOR ethosweb6@gmail.com) ====================
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_NAME)
     conn.row_factory = sqlite3.Row
@@ -322,17 +323,16 @@ CREATE TABLE IF NOT EXISTS users (
     business_category TEXT DEFAULT '', specialty TEXT DEFAULT '', organization_name TEXT DEFAULT '',
     profile_dp TEXT DEFAULT '', bio TEXT DEFAULT '', reward_coins INTEGER DEFAULT 100,
     referral_code TEXT DEFAULT '', referred_by TEXT DEFAULT '', referrals_count INTEGER DEFAULT 0,
-    session_token TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(email, role)
+    session_token TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 )
 """
 
 
 def init_db() -> None:
     with get_connection() as conn:
-        # Auto-migrate old users table from UNIQUE(email) -> UNIQUE(email, role) without losing data
+        # Migrate any old UNIQUE(email) or UNIQUE(email, role) constraint so ethosweb6@gmail.com can have unlimited test accounts
         tbl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
-        if tbl_row and "UNIQUE(email, role)" not in (tbl_row["sql"] or ""):
+        if tbl_row and "UNIQUE" in (tbl_row["sql"] or "").upper():
             conn.execute("PRAGMA foreign_keys = OFF;")
             old_cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
             conn.execute("ALTER TABLE users RENAME TO users_legacy_backup;")
@@ -340,7 +340,7 @@ def init_db() -> None:
             new_cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
             common = [c for c in old_cols if c in new_cols]
             col_csv = ", ".join(common)
-            conn.execute(f"INSERT OR IGNORE INTO users ({col_csv}) SELECT {col_csv} FROM users_legacy_backup;")
+            conn.execute(f"INSERT INTO users ({col_csv}) SELECT {col_csv} FROM users_legacy_backup;")
             conn.execute("DROP TABLE users_legacy_backup;")
             conn.execute("PRAGMA foreign_keys = ON;")
         else:
@@ -394,35 +394,38 @@ def count_listings() -> int:
         return conn.execute("SELECT COUNT(*) as total FROM listings").fetchone()["total"]
 
 
-def register_user(full_name: str, email: str, phone: str, role: str, password: str, city: str = "Phagwara", business_category: str = "", specialty: str = "", organization_name: str = "", profile_dp: str = "", bio: str = "") -> tuple[bool, str]:
-    try:
+def register_user(full_name: str, email: str, phone: str, role: str, password: str, city: str = "Phagwara", business_category: str = "", specialty: str = "", organization_name: str = "", profile_dp: str = "", bio: str = "") -> tuple[bool, str, Optional[int]]:
+    clean_em = email.strip().lower()
+    with get_connection() as conn:
+        if clean_em not in UNLIMITED_ACCESS_EMAILS:
+            exists = conn.execute("SELECT id FROM users WHERE LOWER(email) = ? AND role = ?", (clean_em, role)).fetchone()
+            if exists:
+                other_role = "Business / Property Owner" if role == "Customer" else "Customer"
+                return False, f"This email already has a '{role}' account. Please Log In — or create a '{other_role}' account with this Gmail!", None
         token = uuid.uuid4().hex[:16]
-        with get_connection() as conn:
-            cur = conn.execute(
-                "INSERT INTO users (full_name, email, phone, role, password_hash, city, business_category, specialty, organization_name, profile_dp, bio, reward_coins, session_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (full_name.strip(), email.strip().lower(), phone.strip(), role, hash_password(password), city.strip(), business_category, specialty, organization_name.strip(), profile_dp or DEFAULT_AVATAR, bio.strip(), REFEREE_WELCOME_COINS, token),
-            )
-            new_id = cur.lastrowid
-            prefix = "".join(ch for ch in full_name.upper() if ch.isalpha())[:4] or "NEAR"
-            conn.execute("UPDATE users SET referral_code = ? WHERE id = ?", (f"NN{prefix}{new_id}8", new_id))
-            conn.commit()
-        return True, "Account created successfully!"
-    except sqlite3.IntegrityError:
-        other_role = "Business / Property Owner" if role == "Customer" else "Customer"
-        return False, f"This email already has a '{role}' account. Please Log In — or you can create a '{other_role}' account with this Gmail!"
+        cur = conn.execute(
+            "INSERT INTO users (full_name, email, phone, role, password_hash, city, business_category, specialty, organization_name, profile_dp, bio, reward_coins, session_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (full_name.strip(), clean_em, phone.strip(), role, hash_password(password), city.strip(), business_category, specialty, organization_name.strip(), profile_dp or DEFAULT_AVATAR, bio.strip(), REFEREE_WELCOME_COINS, token),
+        )
+        new_id = cur.lastrowid
+        prefix = "".join(ch for ch in full_name.upper() if ch.isalpha())[:4] or "NEAR"
+        conn.execute("UPDATE users SET referral_code = ? WHERE id = ?", (f"NN{prefix}{new_id}8", new_id))
+        conn.commit()
+    return True, "Account created successfully!", new_id
 
 
 def authenticate_user(email: str, password: str, role: Optional[str] = None) -> Optional[Dict]:
+    clean_em = email.strip().lower()
     with get_connection() as conn:
         if role:
             row = conn.execute(
-                "SELECT * FROM users WHERE LOWER(email) = ? AND password_hash = ? AND role = ?",
-                (email.strip().lower(), hash_password(password), role),
+                "SELECT * FROM users WHERE LOWER(email) = ? AND password_hash = ? AND role = ? ORDER BY id DESC LIMIT 1",
+                (clean_em, hash_password(password), role),
             ).fetchone()
         else:
             row = conn.execute(
-                "SELECT * FROM users WHERE LOWER(email) = ? AND password_hash = ?",
-                (email.strip().lower(), hash_password(password)),
+                "SELECT * FROM users WHERE LOWER(email) = ? AND password_hash = ? ORDER BY id DESC LIMIT 1",
+                (clean_em, hash_password(password)),
             ).fetchone()
         if not row:
             return None
@@ -434,12 +437,18 @@ def authenticate_user(email: str, password: str, role: Optional[str] = None) -> 
         return user
 
 
+def get_user_by_id(user_id: int) -> Optional[Dict]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+
 def get_user_by_email(email: str, role: Optional[str] = None) -> Optional[Dict]:
     with get_connection() as conn:
         if role:
-            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ? AND role = ?", (email.strip().lower(), role)).fetchone()
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ? AND role = ? ORDER BY id DESC LIMIT 1", (email.strip().lower(), role)).fetchone()
         else:
-            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email.strip().lower(),)).fetchone()
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ? ORDER BY id DESC LIMIT 1", (email.strip().lower(),)).fetchone()
         return dict(row) if row else None
 
 
@@ -538,24 +547,26 @@ def find_referrer_by_code(ref_code_input: str) -> Optional[Dict]:
     return None
 
 
-def apply_referral_reward(ref_code_input: str, new_user_email: str, new_user_role: str = "") -> tuple[bool, str]:
+def apply_referral_reward(ref_code_input: str, new_user_email: str, new_user_id: Optional[int] = None) -> tuple[bool, str]:
     code = (ref_code_input or "").strip().upper()
     if not code:
         return False, ""
     referrer = find_referrer_by_code(code)
     if not referrer:
         return False, "Referral code not found."
-    if referrer["email"].strip().lower() == new_user_email.strip().lower():
+    if referrer["email"].strip().lower() == new_user_email.strip().lower() and new_user_email.strip().lower() not in UNLIMITED_ACCESS_EMAILS:
+        return False, "Self-referral is not allowed."
+    if new_user_id is not None and referrer["id"] == new_user_id:
         return False, "Self-referral is not allowed."
     with get_connection() as conn:
         conn.execute(
             "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referrals_count = COALESCE(referrals_count, 0) + 1 WHERE id = ?",
             (REFERRER_BONUS_COINS, referrer["id"]),
         )
-        if new_user_role:
+        if new_user_id is not None:
             conn.execute(
-                "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referred_by = ? WHERE LOWER(email) = ? AND role = ?",
-                (REFEREE_WELCOME_COINS, code, new_user_email.strip().lower(), new_user_role),
+                "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referred_by = ? WHERE id = ?",
+                (REFEREE_WELCOME_COINS, code, new_user_id),
             )
         else:
             conn.execute(
@@ -582,10 +593,15 @@ def seed_india_data() -> None:
     register_user("Ankit Sharma", "customer@nearnest.in", "+919800000001", "Customer", "user123", city="Phagwara", business_category="Customer", specialty="Veg & Non-Veg", organization_name="LPU B.Tech AI & ML", profile_dp="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=300", bio="Looking for clean stays & rides near Law Gate, Phagwara.")
 
     sample = [
-        ("Law Gate Scholars Boys Hostel & PG", "Boys Hostel", "Punjab", "Phagwara", "Law Gate", "Opposite LPU Main Gate, Law Gate, Phagwara", 6200, "per month", 3000, 1, 10, 0, DEFAULT_WEEKLY_MENU, "Chole Bhature + Shahi Paneer & Gulab Jamun", "1-Seater & 2-Seater AC/Cooler", [{"name": "2-Seater Cooler", "price": 6200}, {"name": "2-Seater AC", "price": 7500}], "Harvinder Singh", "+919815500099", "lawgatehostel.pb@gmail.com", "lawgatehostel@okhdfcbank", "Pay 50% advance via UPI.", 1, 48, 4, 31.2536, 75.7037, ["Wi-Fi", "RO Water", "CCTV"], "Bed, Study Desk, 3 Daily Meals", ["https://images.unsplash.com/photo-1595526114035-0d45ed16cfbf?w=800"], "Student-friendly boys hostel at Law Gate."),
-        ("Royal Heritage Girls Hostel", "Girls Hostel", "Jharkhand", "Ranchi", "Lalpur", "Circular Road, Lalpur, Ranchi", 6000, "per month", 3000, 1, 10, 0, DEFAULT_WEEKLY_MENU, "Shahi Paneer, Butter Naan & Gulab Jamun", "Female Warden & CCTV", [{"name": "2-Seater Cooler", "price": 6000}, {"name": "2-Seater AC", "price": 7600}], "Sunita Devi", "+919835100001", "owner@nearnest.in", "sunitahostel.ranchi@okicici", "Pay 50% advance via UPI.", 1, 64, 3, 23.3728, 85.3315, ["Wi-Fi", "Female Warden", "RO Water"], "Bed, Almirah, 3 Daily Meals", ["https://images.unsplash.com/photo-1555854877-bab0e564b8d5?w=800"], "Safe and clean girls hostel."),
-        ("Homestyle Fresh Tiffin & Mess", "Tiffin & Mess", "Jharkhand", "Ranchi", "Lalpur", "Opposite Hariom Tower, Lalpur, Ranchi", 2800, "per month", 0, 1, 10, 1, DEFAULT_WEEKLY_MENU, "Special Biryani / Paneer Feast", "₹90 Trial Meal Available", [{"name": "Lunch + Dinner", "price": 2800}, {"name": "1-Time Trial", "price": 90}], "Sunita Devi", "+919835100001", "owner@nearnest.in", "sunitatiffin.rnc@okicici", "Pay 50% advance via UPI.", 1, 52, 15, 23.3715, 85.3328, ["Doorstep Delivery", "Pure Veg & Non-Veg"], "4 Butter Roti, Dal, Rice, Sabzi", ["https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=800"], "Hygienic monthly tiffin."),
-        ("RideEasy Scooter & Bike Rentals", "Bike & Scooty Rental", "Punjab", "Jalandhar", "Model Town", "Near LPU Highway, Model Town, Jalandhar", 400, "per day", 1000, 1, 15, 1, {}, "", "Original DL Required | 2 Free Helmets", [{"name": "Honda Activa (Daily)", "price": 400}, {"name": "Royal Enfield (Daily)", "price": 950}], "Gurpreet Singh", "+919815500021", "rideeasy.jal@gmail.com", "rideeasy.jal@oksbi", "Pay 50% advance via UPI.", 1, 43, 6, 31.3095, 75.5792, ["Doorstep Delivery", "2 Free Helmets"], "Scooter/Bike + 2 ISI Helmets", ["https://images.unsplash.com/photo-1558981806-ec527fa84c39?w=800"], "Daily & monthly scooter rentals."),
+        ("Law Gate Scholars Boys Hostel & PG", "Boys Hostel", "Punjab", "Phagwara", "Law Gate", "Street 4, Opposite LPU Main Gate, Law Gate, Phagwara, Punjab 144411", 6200, "per month", 3000, 1, 10, 0, DEFAULT_WEEKLY_MENU, "Chole Bhature + Shahi Paneer & Gulab Jamun", "1-Seater & 2-Seater AC/Cooler | 5 Min Walk to LPU Gate", [{"name": "3-Seater Standard", "price": 5000}, {"name": "2-Seater Cooler", "price": 6200}, {"name": "2-Seater AC", "price": 7500}], "Harvinder Singh", "+919815500099", "lawgatehostel.pb@gmail.com", "lawgatehostel@okhdfcbank", "Confirm room on WhatsApp before paying 50% advance via UPI.", 1, 48, 4, 31.2536, 75.7037, ["High-Speed Wi-Fi", "Power Backup", "RO Water", "CCTV"], "Bed, Mattress, Study Desk, Almirah, 3 Daily Meals", ["https://images.unsplash.com/photo-1595526114035-0d45ed16cfbf?w=800", "https://images.unsplash.com/photo-1505693416388-ac5ce068fe85?w=800"], "Clean student-friendly boys hostel at Law Gate, Phagwara."),
+        ("Royal Heritage Girls Hostel", "Girls Hostel", "Jharkhand", "Ranchi", "Lalpur", "Plot 14, Circular Road, Lalpur, Ranchi, Jharkhand 834001", 6000, "per month", 3000, 1, 10, 0, DEFAULT_WEEKLY_MENU, "Shahi Paneer, Butter Naan, Jeera Rice & Gulab Jamun", "2-Seater & 3-Seater AC/Non-AC | Gate Timing: 9:30 PM", [{"name": "3-Seater Non-AC", "price": 5400}, {"name": "2-Seater Cooler", "price": 6000}, {"name": "2-Seater AC", "price": 7600}], "Sunita Devi", "+919835100001", "owner@nearnest.in", "sunitahostel.ranchi@okicici", "Message warden on WhatsApp before paying 50% advance.", 1, 64, 3, 23.3728, 85.3315, ["Wi-Fi", "Female Warden", "24x7 CCTV", "RO Water"], "Bed, Almirah, Study Table, 3 Daily Meals, Electricity", ["https://images.unsplash.com/photo-1555854877-bab0e564b8d5?w=800", "https://images.unsplash.com/photo-1522771739844-6a9f6d5f14af?w=800"], "Safe and centrally located girls hostel near coaching centers."),
+        ("IronPulse 24x7 Unisex Gym & Fitness Studio", "Gym & Fitness", "Delhi", "New Delhi", "Rajouri Garden", "2nd Floor, Main Market Block J, Rajouri Garden, New Delhi 110027", 1500, "per month", 0, 1, 20, 0, {}, "", "5:30 AM - 10:30 PM | 1-Day Free Trial Available", [{"name": "1-Month Membership", "price": 1500}, {"name": "3-Month Transformation", "price": 3900}, {"name": "1-Day Free Trial", "price": 0}], "Coach Vikramjeet", "+919811200012", "gym@nearnest.in", "ironpulsegym@okhdfcbank", "Book a free 1-day trial or pay 50% advance via UPI.", 1, 39, 18, 28.6492, 77.1225, ["Imported Cardio", "Certified Trainers", "Steam Bath", "AC Floor"], "Full Gym Access, Free BMI & Diet Chart, 3 Intro PT Sessions", ["https://images.unsplash.com/photo-1534438327276-14e5300c3a48?w=800"], "Modern unisex fitness studio with strength, CrossFit & Zumba zones."),
+        ("Homestyle Fresh Tiffin & Mess Service", "Tiffin & Mess", "Jharkhand", "Ranchi", "Lalpur", "Opposite Hariom Tower, Circular Road, Lalpur, Ranchi 834001", 2800, "per month", 0, 1, 10, 1, DEFAULT_WEEKLY_MENU, "Special Veg/Chicken Biryani, Paneer Butter Masala & Rasgulla", "Lunch: 12:30 PM | Dinner: 8:00 PM | ₹90 Trial Available", [{"name": "Lunch + Dinner (Monthly)", "price": 2800}, {"name": "Only Lunch (Monthly)", "price": 1600}, {"name": "1-Time Trial Meal", "price": 90}], "Sunita Devi", "+919835100001", "owner@nearnest.in", "sunitatiffin.rnc@okicici", "Confirm delivery address on WhatsApp. Start with ₹90 trial.", 1, 52, 15, 23.3715, 85.3328, ["Doorstep Delivery", "Pure Veg & Non-Veg", "RO Cooking"], "4 Butter Roti, Dal Fry, Rice, Seasonal Sabzi, Salad", ["https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=800"], "Hygienic homestyle monthly tiffin delivery."),
+        ("Silicon Valley Luxury 2 BHK Flat", "Flat", "Karnataka", "Bengaluru", "Koramangala", "4th Block, Near Sony World Signal, Koramangala, Bengaluru 560034", 24000, "per month", 48000, 1, 5, 0, {}, "", "2 BHK Semi-Furnished | Students & Families Welcome", [{"name": "2 BHK Semi-Furnished", "price": 24000}, {"name": "2 BHK Fully Furnished", "price": 29500}], "Karthik Nair", "+919845300003", "karthik.estates.blr@gmail.com", "karthikestates@okaxis", "Schedule a visit first before paying token advance.", 1, 31, 2, 12.9352, 77.6245, ["Gated Society", "Lift", "Covered Parking", "24x7 Security"], "2 Bedrooms, Modular Kitchen, Wardrobes, Geysers, Maintenance", ["https://images.unsplash.com/photo-1502672260266-1c1ef2d93688?w=800"], "Ready-to-move 2 BHK flat in Koramangala."),
+        ("RideEasy Scooter & Bike Rentals", "Bike & Scooty Rental", "Punjab", "Jalandhar", "Model Town", "Near LPU Highway, Model Town, Jalandhar, Punjab 144003", 400, "per day", 1000, 1, 15, 1, {}, "", "Original DL + Govt ID Required | 2 Free Helmets", [{"name": "Honda Activa (Daily)", "price": 400}, {"name": "Royal Enfield 350 (Daily)", "price": 950}, {"name": "Monthly Student Pass", "price": 4500}], "Gurpreet Singh", "+919815500021", "rideeasy.jal@gmail.com", "rideeasy.jal@oksbi", "WhatsApp DL photo to confirm scooter availability.", 1, 43, 6, 31.3095, 75.5792, ["Doorstep Delivery", "2 ISI Helmets", "Zero Hidden Charges"], "Well-maintained Scooter/Bike + 2 ISI Helmets", ["https://images.unsplash.com/photo-1558981806-ec527fa84c39?w=800"], "Easy daily and monthly scooter & bike rentals."),
+        ("FixFast Electrician, Plumber & AC Repair", "Home Repair", "Delhi", "New Delhi", "Mukherjee Nagar", "Shop 12, Main Market, Mukherjee Nagar, New Delhi 110009", 250, "per visit", 0, 0, 0, 1, {}, "", "45-Min Doorstep Arrival | 30-Day Warranty", [{"name": "Electrician / Plumber Visit", "price": 250}, {"name": "AC Jet Service", "price": 599}], "Mukesh Verma", "+919811200022", "fixfast.delhi@gmail.com", "fixfast.mukesh@okicici", "Message issue on WhatsApp; pay via UPI after service.", 1, 27, 8, 28.7041, 77.2111, ["45-Min Arrival", "30-Day Warranty", "Verified Technicians"], "On-Site Inspection, Minor Wiring & Tap Fix", ["https://images.unsplash.com/photo-1581578731548-c64695cc6952?w=800"], "Trusted local electricians, plumbers & AC mechanics."),
+        ("PureDrop 20L RO Water Jar & Gas Supply", "Water Jar & Gas", "Karnataka", "Bengaluru", "Koramangala", "6th Block, Near Forum Mall, Koramangala, Bengaluru 560095", 45, "per jar", 150, 1, 10, 1, {}, "", "20-Min Express Delivery to Room/Floor", [{"name": "Single 20L RO Jar", "price": 45}, {"name": "Monthly 15 Jars", "price": 600}], "Raju Suppliers", "+919845300023", "puredrop.blr@gmail.com", "puredrop.blr@okhdfcbank", "WhatsApp room/floor number for 20-min delivery.", 1, 19, 45, 12.9352, 77.6245, ["20-Min Delivery", "Chilled RO Water", "5kg & 14kg Gas"], "Sealed BIS-Certified 20L RO Water Jar", ["https://images.unsplash.com/photo-1523362628745-0c100150b504?w=800"], "Fast daily drinking water jar & gas cylinder delivery."),
+        ("SafeMove Student & Flat Shifting Tempo", "Shifting & Packers", "Maharashtra", "Pune", "Hinjewadi", "Phase 1 Main Chowk, Hinjewadi, Pune, Maharashtra 411057", 1200, "local shifting", 0, 1, 10, 1, {}, "", "Tata Ace / Pickup | Up to 15 km Shifting", [{"name": "Hostel / Room Shift", "price": 650}, {"name": "1-2 BHK Shift + 2 Helpers", "price": 1200}], "Santosh Logistics", "+919822400024", "safemove.pune@gmail.com", "safemove.pune@okaxis", "Share pick-up & drop points on WhatsApp first.", 1, 35, 4, 18.5913, 73.7389, ["Mini Tempo", "2 Trained Helpers", "Carton Boxes"], "Loading, Transport up to 15 km & Unloading", ["https://images.unsplash.com/photo-1600518464441-9154a4dea21b?w=800"], "Affordable room, PG & apartment shifting service."),
     ]
     with get_connection() as conn:
         for t, cat, st_n, ct, loc, addr, pr, unit, dep, ad, dp, dl, wm, ss, ed, vr, on, op, oe, ou, pi, ver, vw, sl, lat, lng, am, wi, ph, desc in sample:
@@ -593,7 +609,13 @@ def seed_india_data() -> None:
                 "INSERT INTO listings (title, category, state, city, locality, full_address, price, price_unit, deposit, allow_discount, discount_percent, online_delivery, weekly_menu, sunday_special, extra_details, variants, owner_name, owner_phone, owner_email, owner_upi, payment_instructions, is_verified, views_count, available_slots, video_tour_url, latitude, longitude, amenities, whats_included, photos, description, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 'Available')",
                 (t, cat, st_n, ct, loc, addr, pr, unit, dep, ad, dp, dl, json.dumps(wm), ss, ed, json.dumps(vr), on, op, oe, ou, pi, ver, vw, sl, lat, lng, json.dumps(am), wi, json.dumps(ph), desc),
             )
-            conn.execute("INSERT INTO reviews (listing_id, user_name, rating, comment) VALUES (?, 'Priya Verma', 5, 'Very clean and responsive!')", (cur.lastrowid,))
+            lid = cur.lastrowid
+            conn.execute("INSERT INTO reviews (listing_id, user_name, rating, comment) VALUES (?, 'Priya Verma', 5, 'Very clean, reliable, and responsive!')", (lid,))
+            if cat in ["Flat", "Room", "PG", "Boys Hostel", "Girls Hostel"]:
+                conn.execute(
+                    "INSERT INTO roommates (listing_id, listing_title, city, seeker_name, seeker_phone, occupation, budget_share, preferences) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (lid, t, ct, "Aarav / Sneha (Verified)", "+919876543210", "B.Tech / IT Professional", pr // 2, "Non-smoker, tidy habits, peaceful study environment"),
+                )
         conn.commit()
 
 
@@ -681,13 +703,38 @@ def get_listings(state: str = "All States", city: str = "All Cities", category: 
         q += " AND price <= ?"; p.append(max_price)
     if search_query.strip():
         t = f"%{search_query.strip()}%"
-        q += " AND (title LIKE ? OR city LIKE ? OR locality LIKE ? OR category LIKE ?)"; p.extend([t] * 4)
+        q += " AND (title LIKE ? OR state LIKE ? OR city LIKE ? OR locality LIKE ? OR category LIKE ?)"; p.extend([t] * 5)
     q += " ORDER BY price ASC" if sort_by == "Price: Low to High" else (" ORDER BY price DESC" if sort_by == "Price: High to Low" else " ORDER BY id DESC")
     with get_connection() as conn:
         return [_hydrate_listing(r) for r in conn.execute(q, p).fetchall()]
 
 
-def create_booking(booking_data: Dict, owner_email: str = "", owner_name: str = "") -> str:
+def calculate_booking_discount(base_total: int, item: Dict, promo_code: str, redeem_10k_coins: bool = False, redeem_coins: bool = False) -> tuple[int, str, int]:
+    total_disc, labels = 0, []
+    if item.get("allow_discount", 0) and int(item.get("discount_percent", 0)) > 0:
+        total_disc += int((base_total * int(item["discount_percent"])) / 100)
+        labels.append(f"Owner {item['discount_percent']}% Off")
+    code = promo_code.strip().upper()
+    if code in PROMO_CODES:
+        rule = PROMO_CODES[code]
+        rem = max(0, base_total - total_disc)
+        total_disc += int((rem * rule["value"]) / 100) if rule["type"] == "percent" else min(rem, rule["value"])
+        labels.append(code)
+    coins_used = 0
+    if redeem_10k_coins:
+        rem = max(0, base_total - total_disc)
+        cd = int((rem * COINS_REWARD_DISCOUNT_PCT) / 100)
+        if cd > 0:
+            total_disc += cd; coins_used = COINS_REWARD_TARGET; labels.append("10,000 Coins (15% OFF)")
+    elif redeem_coins:
+        rem = max(0, base_total - total_disc)
+        cd = min(rem, 50)
+        if cd > 0:
+            total_disc += cd; coins_used = 100; labels.append("100 Coins (-₹50)")
+    return min(base_total, total_disc), " + ".join(labels), coins_used
+
+
+def create_booking(booking_data: Dict, owner_email: str = "", owner_name: str = "", customer_user_id: Optional[int] = None) -> str:
     ref = f"NN-{uuid.uuid4().hex[:6].upper()}"
     with get_connection() as conn:
         conn.execute(
@@ -696,8 +743,8 @@ def create_booking(booking_data: Dict, owner_email: str = "", owner_name: str = 
         )
         conn.commit()
     if booking_data.get("coins_redeemed", 0) > 0:
-        adjust_coins(booking_data["customer_email"], -int(booking_data["coins_redeemed"]))
-    adjust_coins(booking_data["customer_email"], 50)
+        adjust_coins(booking_data["customer_email"], -int(booking_data["coins_redeemed"]), user_id=customer_user_id)
+    adjust_coins(booking_data["customer_email"], 50, user_id=customer_user_id)
     if owner_email:
         send_owner_booking_alert(owner_email, owner_name, booking_data, ref)
     return ref
@@ -724,11 +771,52 @@ def get_owner_bookings(owner_email: str) -> List[Dict]:
         return [dict(r) for r in conn.execute("SELECT b.*, l.category as listing_category FROM bookings b INNER JOIN listings l ON b.listing_id = l.id WHERE LOWER(l.owner_email) = ? ORDER BY b.id DESC", (owner_email.strip().lower(),)).fetchall()]
 
 
+def get_owner_visits(owner_email: str) -> List[Dict]:
+    with get_connection() as conn:
+        return [dict(r) for r in conn.execute("SELECT v.* FROM visits v INNER JOIN listings l ON v.listing_id = l.id WHERE LOWER(l.owner_email) = ? ORDER BY v.id DESC", (owner_email.strip().lower(),)).fetchall()]
+
+
+def create_visit(visit_data: Dict) -> str:
+    ref = f"VIS-{uuid.uuid4().hex[:5].upper()}"
+    with get_connection() as conn:
+        conn.execute("INSERT INTO visits (visit_ref, listing_id, listing_title, city, visitor_name, visitor_phone, visit_type, visit_date, visit_slot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (ref, visit_data["listing_id"], visit_data["listing_title"], visit_data["city"], visit_data["visitor_name"], visit_data["visitor_phone"], visit_data["visit_type"], visit_data["visit_date"], visit_data["visit_slot"]))
+        conn.commit()
+    return ref
+
+
+def get_visits() -> List[Dict]:
+    with get_connection() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM visits ORDER BY id DESC").fetchall()]
+
+
+def add_roommate_post(data: Dict) -> None:
+    with get_connection() as conn:
+        conn.execute("INSERT INTO roommates (listing_id, listing_title, city, seeker_name, seeker_phone, occupation, budget_share, preferences) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (data["listing_id"], data["listing_title"], data["city"], data["seeker_name"], data["seeker_phone"], data["occupation"], data["budget_share"], data["preferences"]))
+        conn.commit()
+
+
 def get_roommate_posts(city_filter: str = "All Cities") -> List[Dict]:
     with get_connection() as conn:
         if city_filter != "All Cities":
             return [dict(r) for r in conn.execute("SELECT * FROM roommates WHERE city = ? ORDER BY id DESC", (city_filter,)).fetchall()]
         return [dict(r) for r in conn.execute("SELECT * FROM roommates ORDER BY id DESC").fetchall()]
+
+
+def create_report(listing_id: int, listing_title: str, reporter_name: str, reason: str, details: str) -> None:
+    with get_connection() as conn:
+        conn.execute("INSERT INTO reports (listing_id, listing_title, reporter_name, reason, details) VALUES (?, ?, ?, ?, ?)", (listing_id, listing_title, reporter_name.strip(), reason, details.strip()))
+        conn.commit()
+
+
+def get_reports() -> List[Dict]:
+    with get_connection() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM reports ORDER BY id DESC").fetchall()]
+
+
+def resolve_report(report_id: int) -> None:
+    with get_connection() as conn:
+        conn.execute("UPDATE reports SET status = 'Resolved' WHERE id = ?", (report_id,))
+        conn.commit()
 
 
 def get_upi_qr_url(amount: int, note_ref: str, upi_id: str = "", payee_name: str = "NearNest India") -> str:
@@ -744,20 +832,38 @@ def generate_receipt_text(bk: Dict) -> str:
         f"Ref: {bk['booking_ref']} | Status: {bk.get('booking_status', 'Pending Verification')}\n"
         f"Listing: {bk['listing_title']} ({bk['city']}) - {bk.get('selected_variant') or 'Standard'}\n"
         f"Customer: {bk['customer_name']} ({bk['customer_phone']})\n"
+        f"Discount: {bk.get('promo_used') or 'None'} (Saved INR {bk.get('discount_amount', 0):,})\n"
         f"Paid: INR {bk['paid_amount']:,} | Due: INR {bk['remaining_amount']:,}\n"
         f"UTR: {bk.get('utr_number') or 'Pay at Venue / Pending'}\n"
         f"Support: {SUPPORT_WHATSAPP_NUMBER} | {SUPPORT_EMAIL}\n"
     )
 
 
+def get_reviews(listing_id: int) -> List[Dict]:
+    with get_connection() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM reviews WHERE listing_id = ? ORDER BY id DESC", (listing_id,)).fetchall()]
+
+
+def add_review(listing_id: int, user_name: str, rating: int, comment: str, user_email: str = "", user_id: Optional[int] = None) -> None:
+    with get_connection() as conn:
+        conn.execute("INSERT INTO reviews (listing_id, user_name, rating, comment) VALUES (?, ?, ?, ?)", (listing_id, user_name, rating, comment))
+        conn.commit()
+    if user_email or user_id:
+        adjust_coins(user_email, 25, user_id=user_id)
+
+
 def run_smart_assistant(user_query: str, location_hint: str, listings: List[Dict]) -> tuple[str, List[Dict]]:
     q_low = f"{user_query} {location_hint}".lower()
+    budget_nums = [int(n) for n in re.findall(r"\b\d{3,6}\b", q_low)]
+    budget_limit = max(budget_nums) if budget_nums else None
     scored = []
     for item in listings:
-        blob = f"{item['title']} {item['category']} {item['city']} {item['locality']} {item['whats_included']}".lower()
+        blob = f"{item['title']} {item['category']} {item['city']} {item['locality']} {item['whats_included']} {item['description']}".lower()
         score = sum(2 for w in re.findall(r"[a-z]{3,}", q_low) if w in blob)
         if location_hint.strip() and location_hint.strip().lower() in blob:
             score += 5
+        if budget_limit and item["price"] <= budget_limit:
+            score += 3
         scored.append((score, item))
     scored.sort(key=lambda x: x[0], reverse=True)
     top = [x[1] for x in scored[:6]] if scored else listings[:4]
@@ -771,12 +877,14 @@ defaults = {
     "reset_role": "Customer", "incoming_ref": "", "biz_lat": 31.253600, "biz_lng": 75.703700, "ai_preset_query": "",
     "viewed_ids": set(), "qf_offers": False, "qf_under5k": False, "qf_delivery": False, "qf_verified": False,
     "auth_view": "signup", "su_step": 1, "su_role_val": "Customer", "su_name_val": "", "su_city_val": "Phagwara",
-    "su_dp_data": DEFAULT_AVATAR, "su_biz_cat_val": "Boys Hostel", "su_org_val": "", "su_spec_val": "Veg & Non-Veg",
-    "wiz_step": 1, "wiz_cat": "Boys Hostel", "wiz_title": "", "wiz_photos": [], "wiz_price": 5800,
-    "wiz_unit": "per month", "wiz_deposit": 2500, "wiz_slots": 5,
-    "wiz_variants_txt": CATEGORY_TEMPLATES["Boys Hostel"]["variants_default"],
-    "wiz_included": CATEGORY_TEMPLATES["Boys Hostel"]["included"],
-    "wiz_amenities": CATEGORY_TEMPLATES["Boys Hostel"]["amenities"],
+    "su_dp_data": DEFAULT_AVATAR, "su_biz_cat_val": "Gym & Fitness", "su_org_val": "", "su_spec_val": "Unisex Gym & Cardio",
+    "wiz_step": 1, "wiz_cat": "Gym & Fitness", "wiz_title": "", "wiz_desc": "", "wiz_video": "", "wiz_photos": [],
+    "wiz_price": 1500, "wiz_unit": "per month", "wiz_deposit": 0, "wiz_slots": 20,
+    "wiz_variants_txt": CATEGORY_TEMPLATES["Gym & Fitness"]["variants_default"],
+    "wiz_included": CATEGORY_TEMPLATES["Gym & Fitness"]["included"],
+    "wiz_extra": CATEGORY_TEMPLATES["Gym & Fitness"]["extra_default"],
+    "wiz_amenities": CATEGORY_TEMPLATES["Gym & Fitness"]["amenities"],
+    "wiz_menu": dict(DEFAULT_WEEKLY_MENU), "wiz_sunday": "Shahi Paneer / Biryani & Gulab Jamun",
 }
 for k, v in defaults.items():
     if k not in st.session_state:
@@ -807,10 +915,12 @@ if selected_cat not in CATEGORIES:
     selected_cat = "All Categories"
 sub_tab, checkout_id_str, session_token = qp.get("sub", ""), qp.get("id", ""), qp.get("s", "")
 curr_user = get_user_by_token(session_token) if session_token else None
-user_key = f"{curr_user['email']}_{curr_user['role']}" if curr_user else "guest"
+user_key = f"u_{curr_user['id']}" if curr_user else "guest"
 wishlist_ids = get_wishlist_ids(user_key)
 wish_count = len(wishlist_ids)
 coins_display = curr_user["reward_coins"] if curr_user else 100
+owner_dps_map = get_all_owner_dps()
+ratings_map = get_all_rating_stats()
 
 
 def make_url(
@@ -841,7 +951,7 @@ def toggle_filter_url(fk: str) -> str:
     return make_url("home", cat=selected_cat, extra={"qf": fk})
 
 
-# ==================== CSS (DARK-MODE SAFE) ====================
+# ==================== CSS (DARK-MODE SAFE + CLEAN BOTTOM NAV) ====================
 st.markdown(
     """
     <style>
@@ -849,9 +959,9 @@ st.markdown(
         header[data-testid="stHeader"] {background: transparent; height: 0;}
         .stAppDeployButton {display: none;}
         html, body, [class*="css"] {background-color: #0F172A !important; color: #F8FAFC !important;}
-        .block-container {padding-top: 0.65rem !important; padding-bottom: 5.8rem !important; max-width: 1020px !important;}
+        .block-container {padding-top: 0.65rem !important; padding-bottom: 6.2rem !important; max-width: 1020px !important;}
         footer, [data-testid="stFooter"], [data-testid="stStatusWidget"], [data-testid="manage-app-button"], [class*="viewerBadge"], a[href*="streamlit.io"] {
-            bottom: 74px !important; right: 8px !important; transform: scale(0.78); z-index: 999990 !important;
+            bottom: 76px !important; right: 8px !important; transform: scale(0.75); z-index: 999990 !important;
         }
         [data-testid="stAlert"], [data-testid="stAlert"] > div {background-color: #FEF3C7 !important; border: 1.5px solid #F59E0B !important; border-radius: 12px !important;}
         [data-testid="stAlert"] p, [data-testid="stAlert"] div {color: #78350F !important; font-weight: 700 !important;}
@@ -893,6 +1003,7 @@ st.markdown(
         .price-tag {font-size: 1.25rem; font-weight: 800; color: #FFFFFF !important; margin-top: 4px;}
         .half-pay-badge {display: inline-block; background: #DCFCE7; color: #14532D !important; font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 6px; margin: 3px 0 6px;}
         .included-box {background: #1E293B; border-left: 3px solid #FBBF24; padding: 7px 10px; border-radius: 0 8px 8px 0; font-size: 12px; color: #F8FAFC !important; margin-bottom: 8px;}
+        .sunday-box {background: #FFFBEB; border: 1px dashed #F59E0B; padding: 6px 10px; border-radius: 8px; font-size: 12px; color: #78350F !important; font-weight: 700; margin-bottom: 8px;}
         .nn-checkout-btn {display: block; width: 100%; text-align: center; background: #FBBF24; color: #0F172A !important; text-decoration: none !important; font-weight: 800; font-size: 13px; padding: 10px 14px; border-radius: 11px;}
         .nn-back-btn {display: inline-block; background: #1E293B; color: #F8FAFC !important; border: 1px solid #334155; text-decoration: none !important; font-weight: 700; font-size: 12.5px; padding: 7px 14px; border-radius: 10px; margin-bottom: 10px;}
 
@@ -913,13 +1024,14 @@ st.markdown(
         .nn-owner-support-card {background: #1E293B; color: #F8FAFC !important; padding: 15px; border-radius: 14px; border: 1px solid #FBBF24; margin-bottom: 10px;}
         .nn-owner-support-card a {color: #FBBF24 !important; font-weight: 700; text-decoration: none;}
 
+        .dp-avatar-sm {width: 42px; height: 42px; border-radius: 50%; object-fit: cover; border: 2px solid #FBBF24; margin-right: 10px;}
         .dp-studio-preview {width: 88px; height: 88px; border-radius: 50%; object-fit: cover; border: 3px solid #FBBF24;}
         .nn-coins-card {background: #FFFBEB; border: 1.5px solid #F59E0B; border-radius: 14px; padding: 12px 14px; margin-bottom: 12px; color: #0F172A !important;}
         .nn-coins-card * {color: #0F172A !important;}
         .nn-coins-bar-bg {width: 100%; height: 9px; background: #FDE68A; border-radius: 999px; overflow: hidden; margin: 8px 0;}
         .nn-coins-bar-fill {height: 100%; background: #0F172A; border-radius: 999px;}
 
-        .nn-bottom-nav {position: fixed; bottom: 0; left: 0; right: 0; height: 62px; background: #0F172A; border-top: 1px solid #334155; display: grid; grid-template-columns: repeat(6, 1fr); align-items: center; z-index: 999999;}
+        .nn-bottom-nav {position: fixed; bottom: 0; left: 0; right: 0; height: 64px; background: #0F172A; border-top: 1px solid #334155; display: grid; grid-template-columns: repeat(6, 1fr); align-items: center; z-index: 2147483647 !important;}
         .nn-nav-item {display: flex; flex-direction: column; align-items: center; justify-content: center; text-decoration: none !important; color: #94A3B8 !important; font-size: 10px; font-weight: 700; gap: 2px;}
         .nn-nav-item span:first-child {font-size: 17px;}
         .nn-nav-item.active {color: #FBBF24 !important; font-weight: 800;}
@@ -978,9 +1090,20 @@ def render_front_card(item: Dict, prefix: str = "main") -> None:
             third_badge = f"<span class='badge-disc'>{disc_pct}% OFF</span>" if (allow_disc and disc_pct > 0 and item.get("status") == "Available") else availability_badge_html(item)
             st.markdown(f"<span class='badge-navy'>{item['category']}</span> <span class='badge-gold'>📍 {item['locality']}, {item['city']}</span> {third_badge}", unsafe_allow_html=True)
             st.markdown(f"#### {item['title']}")
+            avg_r, cnt_r = ratings_map.get(item["id"], (5.0, 1))
+            sub_bits = [f"★ {avg_r} ({cnt_r})"]
+            if item.get("is_verified"):
+                sub_bits.append("✔ Verified")
+            if item.get("online_delivery"):
+                sub_bits.append("🚚 Delivery")
+            if len(item.get("variants") or []) > 1:
+                sub_bits.append(f"{len(item['variants'])} Plans")
+            st.caption("  •  ".join(sub_bits))
             eff = item["price"] - int((item["price"] * disc_pct) / 100) if (allow_disc and disc_pct > 0) else item["price"]
             st.markdown(f"<div class='price-tag'>₹{eff:,} <span style='font-size:12px;color:#CBD5E1;'>({item['price_unit']})</span></div><div class='half-pay-badge'>50% Advance: ₹{eff // 2:,} Now</div>", unsafe_allow_html=True)
             st.markdown(f"<div class='included-box'><b>Included:</b> {item['whats_included']}</div>", unsafe_allow_html=True)
+            if item.get("sunday_special"):
+                st.markdown(f"<div class='sunday-box'>🌟 Sunday Special: {item['sunday_special']}</div>", unsafe_allow_html=True)
             st.markdown(f'<a href="{make_url("checkout", item_id=item["id"])}" target="_self" class="nn-checkout-btn">View Details & Book (₹{eff // 2:,} Adv) →</a>', unsafe_allow_html=True)
 
 
@@ -988,57 +1111,184 @@ def render_checkout_page(item: Dict) -> None:
     if item["id"] not in st.session_state.viewed_ids:
         increment_listing_views(item["id"])
         st.session_state.viewed_ids.add(item["id"])
-    st.markdown(f'<a href="{make_url("home")}" target="_self" class="nn-back-btn">← Back to Home</a>', unsafe_allow_html=True)
+        item["views_count"] = int(item.get("views_count", 0)) + 1
+
+    st.markdown(f'<a href="{make_url("home", cat=item["category"])}" target="_self" class="nn-back-btn">← Back to {item["category"]}</a>', unsafe_allow_html=True)
     owner_upi = (item.get("owner_upi") or "").strip() or PLATFORM_UPI_ID
+    owner_pay_guide = (item.get("payment_instructions") or "").strip() or "Confirm availability with owner on WhatsApp before paying 50% advance."
     clean_phone = "".join(ch for ch in item["owner_phone"] if ch.isdigit())
+    allow_disc = bool(item.get("allow_discount", 0))
+    disc_pct = int(item.get("discount_percent", 0))
+
     variants = item.get("variants") or [{"name": f"Standard ({item['price_unit']})", "price": int(item["price"])}]
-    idx = st.selectbox("Select Plan", list(range(len(variants))), format_func=lambda i: f"{variants[i]['name']} — ₹{int(variants[i]['price']):,}", key=f"var_{item['id']}")
-    v_name, base_p = variants[idx]["name"], int(variants[idx]["price"])
-    half_p = base_p // 2
+    with st.container(border=True):
+        st.markdown(f"<span class='badge-navy'>{item['category']}</span> <span class='badge-gold'>📍 {item['locality']}, {item['city']}</span> {availability_badge_html(item)}", unsafe_allow_html=True)
+        st.markdown(f"### {item['title']}")
+        st.caption(f"Address: {item['full_address']} • 👁️ {item.get('views_count', 0)} views")
+        idx = st.selectbox("Select Plan / Room / Package", list(range(len(variants))), format_func=lambda i: f"{variants[i]['name']} — ₹{int(variants[i]['price']):,}", key=f"var_{item['id']}")
+        v_name, base_p = variants[idx]["name"], int(variants[idx]["price"])
+        eff_p = base_p - int((base_p * disc_pct) / 100) if (allow_disc and disc_pct > 0 and base_p > 100) else base_p
+        half_p = eff_p // 2
+        st.markdown(f"<div class='price-tag'>₹{eff_p:,} <span style='font-size:12px;color:#CBD5E1;'>({v_name})</span></div><div class='half-pay-badge'>50% Advance: Pay ₹{half_p:,} Now</div>", unsafe_allow_html=True)
 
-    st.markdown(f"### {item['title']}  •  ₹{base_p:,}")
-    c1, c2 = st.columns([1.2, 1.8])
-    with c1:
-        if item["photos"]:
-            st.image(item["photos"][0], use_container_width=True)
-        if half_p > 0:
-            st.image(get_upi_qr_url(half_p, f"ADV-{item['id']}", owner_upi, item["owner_name"]), caption=f"Scan UPI QR: ₹{half_p:,}")
-    with c2:
-        st.write(f"**Address:** {item['full_address']}")
-        st.write(f"**Included:** {item['whats_included']}")
-        st.write(f"**Direct UPI ID:** `{owner_upi}`")
-        wa_text = f"Hello {item['owner_name']}, interested in {item['title']} ({v_name}) on NearNest."
-        st.link_button("💬 WhatsApp Owner", f"https://wa.me/{clean_phone}?text={urllib.parse.quote(wa_text)}", use_container_width=True)
-        st.link_button("🧭 Google Maps Directions", f"https://www.google.com/maps/search/?api=1&query={item['latitude']},{item['longitude']}", use_container_width=True)
+    tab1, tab2 = st.tabs(["📋 Overview & Contact", "💳 Book & Pay"])
 
-    with st.form(key=f"bk_{item['id']}"):
-        st.markdown("#### Confirm Booking (50% Advance)")
-        b1, b2 = st.columns(2)
-        c_name = b1.text_input("Full Name *", value=curr_user["full_name"] if curr_user else "")
-        c_phone = b2.text_input("Mobile *", value=curr_user["phone"] if curr_user else "")
-        b3, b4 = st.columns(2)
-        c_email = b3.text_input("Email *", value=curr_user["email"] if curr_user else "")
-        c_id = b4.text_input("ID Proof / Address *", placeholder="College ID / Address")
-        b5, b6 = st.columns(2)
-        c_date = b5.date_input("Start Date *", min_value=date.today())
-        utr = b6.text_input("12-Digit UPI UTR (Optional)")
-        if st.form_submit_button("Confirm Booking & Generate Slip", type="primary", use_container_width=True):
-            if c_name.strip() and c_phone.strip() and c_email.strip() and c_id.strip():
-                payload = {
-                    "listing_id": item["id"], "listing_title": item["title"], "city": item["city"],
-                    "selected_variant": v_name, "customer_name": c_name.strip(), "customer_phone": c_phone.strip(),
-                    "customer_email": c_email.strip(), "customer_id_proof": c_id.strip(), "checkin_date": str(c_date),
-                    "guests_count": 1, "promo_used": "", "discount_amount": 0, "coins_redeemed": 0,
-                    "payment_plan": "50% Half Advance", "total_amount": base_p, "paid_amount": half_p,
-                    "remaining_amount": base_p - half_p, "payment_method": f"UPI ({owner_upi})",
-                    "utr_number": utr.strip(), "payment_screenshot": "", "booking_status": "Pending Verification", "special_requests": "",
-                }
-                ref = create_booking(payload, owner_email=item["owner_email"], owner_name=item["owner_name"])
-                wa_slip = build_whatsapp_booking_slip_url(item["owner_phone"], item["owner_name"], payload, ref)
-                st.success(f"Booking Confirmed! Ref: **{ref}** (+50 Coins earned)")
-                st.link_button("📲 Send Booking Slip on WhatsApp", wa_slip, use_container_width=True)
-            else:
-                st.error("Please fill all required (*) fields.")
+    with tab1:
+        c1, c2 = st.columns([1.2, 1.8])
+        with c1:
+            if item["photos"]:
+                st.image(item["photos"][0], use_container_width=True)
+            if len(item["photos"]) > 1:
+                with st.expander(f"View All Photos ({len(item['photos'])})"):
+                    for ph in item["photos"][1:]:
+                        st.image(ph, use_container_width=True)
+            b_w1, b_w2 = st.columns(2)
+            in_wish = item["id"] in wishlist_ids
+            if b_w1.button("❤️ Saved" if in_wish else "🤍 Save", key=f"wish_chk_{item['id']}", use_container_width=True):
+                toggle_wishlist(user_key, item["id"]); st.rerun()
+            sh_txt = f"Check out *{item['title']}* ({item['category']} in {item['city']}) on NearNest! Price: ₹{eff_p:,} 👉 https://nearnest-web.vercel.app/"
+            b_w2.link_button("📤 Share", f"https://wa.me/?text={urllib.parse.quote(sh_txt)}", use_container_width=True)
+
+        with c2:
+            if item.get("deposit", 0) > 0:
+                st.caption(f"Refundable Security Deposit: ₹{item['deposit']:,}")
+            if item.get("extra_details"):
+                st.caption(f"Highlights: {item['extra_details']}")
+            st.markdown(f"<div class='included-box'><b>What's Included:</b> {item['whats_included']}</div>", unsafe_allow_html=True)
+            if item.get("amenities"):
+                st.write("**Amenities:** " + "  •  ".join(item["amenities"]))
+            if item.get("description"):
+                st.caption(item["description"])
+            if item.get("sunday_special"):
+                st.markdown(f"<div class='sunday-box'>🌟 Sunday Special: {item['sunday_special']}</div>", unsafe_allow_html=True)
+            if item.get("video_tour_url", "").strip():
+                vid = item["video_tour_url"].strip()
+                st.markdown("##### 🎬 Video Tour")
+                if "youtube.com" in vid or "youtu.be" in vid:
+                    st.video(vid)
+                else:
+                    st.link_button("🎬 Watch Video Tour", vid, use_container_width=True)
+
+        if item.get("weekly_menu") and any(item["weekly_menu"].values()):
+            with st.expander("🍱 Weekly Menu (Mon–Sat) & Sunday Special"):
+                mdf = pd.DataFrame([{"Day": k, "Menu": v} for k, v in item["weekly_menu"].items()])
+                if item.get("sunday_special"):
+                    mdf = pd.concat([mdf, pd.DataFrame([{"Day": "🌟 Sunday", "Menu": item["sunday_special"]}])], ignore_index=True)
+                st.table(mdf.set_index("Day"))
+
+        with st.container(border=True):
+            st.markdown("#### Owner Contact & Directions")
+            odp = owner_dps_map.get(item["owner_email"].strip().lower(), DEFAULT_AVATAR)
+            st.markdown(f'<div style="display:flex;align-items:center;margin-bottom:8px;"><img src="{odp}" class="dp-avatar-sm" /><div><b>{item["owner_name"]}</b><br><span style="font-size:12px;color:#CBD5E1;">{item["owner_phone"]} • {item["owner_email"]}</span></div></div>', unsafe_allow_html=True)
+            wa_text = f"Hello {item['owner_name']}, interested in {item['title']} ({v_name}) on NearNest. Please confirm availability."
+            o1, o2, o3 = st.columns(3)
+            o1.link_button("💬 WhatsApp Owner", f"https://wa.me/{clean_phone}?text={urllib.parse.quote(wa_text)}", use_container_width=True)
+            o2.link_button("🧭 Google Maps", f"https://www.google.com/maps/search/?api=1&query={item['latitude']},{item['longitude']}", use_container_width=True)
+            o3.link_button("📞 Call Owner", f"tel:{item['owner_phone']}", use_container_width=True)
+
+        revs = get_reviews(item["id"])
+        avg_r = round(sum(r["rating"] for r in revs) / len(revs), 1) if revs else 5.0
+        with st.expander(f"⭐ Reviews & Ratings ({len(revs)} • ★ {avg_r}/5)"):
+            for r in revs:
+                st.markdown(f"**{r['user_name']}** — {'⭐' * r['rating']}")
+                st.write(r["comment"])
+                st.divider()
+            with st.form(key=f"rev_{item['id']}"):
+                rn = st.text_input("Your Name", value=curr_user["full_name"] if curr_user else "")
+                rr = st.selectbox("Rating", [5, 4, 3, 2, 1])
+                rc = st.text_area("Write Review")
+                if st.form_submit_button("Submit Review (+25 Coins)"):
+                    if rn.strip() and rc.strip():
+                        add_review(item["id"], rn.strip(), rr, rc.strip(), user_email=curr_user["email"] if curr_user else "", user_id=curr_user["id"] if curr_user else None)
+                        st.success("Review added! (+25 Coins)"); st.rerun()
+
+        with st.expander("🚩 Report Incorrect Price or Info"):
+            with st.form(key=f"rep_{item['id']}"):
+                rpn = st.text_input("Your Name", value=curr_user["full_name"] if curr_user else "Anonymous")
+                rpr = st.selectbox("Reason", ["Incorrect Price", "Wrong Address", "Owner Not Responding", "Outdated Listing"])
+                rpd = st.text_area("Details")
+                if st.form_submit_button("Submit Report"):
+                    create_report(item["id"], item["title"], rpn or "Anonymous", rpr, rpd)
+                    st.success("Report submitted to NearNest Admin.")
+
+    with tab2:
+        with st.container(border=True):
+            p1, p2 = st.columns([1.6, 1])
+            with p1:
+                st.markdown(f"#### Direct Owner Payment ({item['owner_name']})")
+                st.write(owner_pay_guide)
+                st.code(owner_upi, language=None)
+                wa_p = f"Hello {item['owner_name']}, I am ready to pay advance for {item['title']} ({v_name}). Please confirm UPI {owner_upi}."
+                st.link_button("💬 Message Owner Before Paying", f"https://wa.me/{clean_phone}?text={urllib.parse.quote(wa_p)}", use_container_width=True)
+            with p2:
+                if half_p > 0:
+                    st.image(get_upi_qr_url(half_p, f"ADV-{item['id']}", owner_upi, item["owner_name"]), caption=f"Scan UPI QR: ₹{half_p:,}")
+                else:
+                    st.success("Free Trial — ₹0 Today!")
+
+        with st.form(key=f"bk_{item['id']}"):
+            st.markdown(f"#### Confirm Booking — {v_name}")
+            b1, b2 = st.columns(2)
+            c_name = b1.text_input("Full Name *", value=curr_user["full_name"] if curr_user else "")
+            c_phone = b2.text_input("Mobile *", value=curr_user["phone"] if curr_user else "")
+            b3, b4 = st.columns(2)
+            c_email = b3.text_input("Email *", value=curr_user["email"] if curr_user else "")
+            c_id = b4.text_input("ID Proof / Address *", placeholder="College ID / Address")
+            b5, b6, b7 = st.columns(3)
+            c_date = b5.date_input("Start Date *", min_value=date.today())
+            c_qty = b6.number_input("Units / Guests", 1, 20, 1)
+            c_promo = b7.text_input("Promo Code", placeholder="FIRST10", disabled=not allow_disc)
+
+            pay_opt = "Free Trial (₹0)" if base_p == 0 else st.radio("Payment Split", ["50% Half Advance", "100% Full Payment"], horizontal=True)
+            pay_mode = st.selectbox("Payment Method", [f"Direct UPI to Owner ({owner_upi})", "Pay Cash / UPI at Venue"])
+
+            has_10k = bool(curr_user and curr_user.get("reward_coins", 0) >= COINS_REWARD_TARGET and base_p >= 100)
+            has_100 = bool(curr_user and curr_user.get("reward_coins", 0) >= 100 and base_p >= 100 and not has_10k)
+            r10k = st.checkbox(f"🎉 Redeem 10,000 Coins ({COINS_REWARD_DISCOUNT_PCT}% OFF)") if has_10k else False
+            r100 = st.checkbox(f"🪙 Redeem 100 Coins (-₹50 | Balance: {curr_user['reward_coins']:,})") if has_100 else False
+
+            u1, u2 = st.columns(2)
+            utr = u1.text_input("12-Digit UPI UTR (Optional)")
+            ss_file = u2.file_uploader("Payment Screenshot (Optional)", type=["png", "jpg", "jpeg", "webp"])
+            notes = st.text_input("Special Requests (Optional)")
+
+            if st.form_submit_button("Confirm Booking & Generate Slip", type="primary", use_container_width=True):
+                if c_name.strip() and c_phone.strip() and c_email.strip() and c_id.strip():
+                    raw_tot = int(base_p * c_qty)
+                    d_amt, d_lbl, c_used = calculate_booking_discount(raw_tot, item, c_promo if allow_disc else "", redeem_10k_coins=r10k, redeem_coins=r100) if base_p > 100 else (0, v_name, 0)
+                    net_tot = max(0, raw_tot - d_amt)
+                    paid = net_tot // 2 if pay_opt.startswith("50%") else net_tot
+                    rem = net_tot - paid
+                    ss_data = encode_image_file(ss_file, max_width=700) if ss_file else ""
+                    payload = {
+                        "listing_id": item["id"], "listing_title": item["title"], "city": item["city"],
+                        "selected_variant": v_name, "customer_name": c_name.strip(), "customer_phone": c_phone.strip(),
+                        "customer_email": c_email.strip(), "customer_id_proof": c_id.strip(), "checkin_date": str(c_date),
+                        "guests_count": int(c_qty), "promo_used": d_lbl, "discount_amount": d_amt, "coins_redeemed": c_used,
+                        "payment_plan": pay_opt, "total_amount": net_tot, "paid_amount": paid, "remaining_amount": rem,
+                        "payment_method": pay_mode, "utr_number": utr.strip(), "payment_screenshot": ss_data,
+                        "booking_status": "Confirmed" if net_tot == 0 else "Pending Verification", "special_requests": notes.strip(),
+                    }
+                    ref = create_booking(payload, owner_email=item["owner_email"], owner_name=item["owner_name"], customer_user_id=curr_user["id"] if curr_user else None)
+                    wa_slip = build_whatsapp_booking_slip_url(item["owner_phone"], item["owner_name"], payload, ref)
+                    st.success(f"Booking Submitted! Ref: **{ref}** | Pay Now: ₹{paid:,} | Due: ₹{rem:,} (+50 Coins)")
+                    st.link_button("📲 Send Booking Slip to Owner on WhatsApp", wa_slip, use_container_width=True)
+                else:
+                    st.error("Please fill all required (*) fields.")
+
+        with st.expander("🎥 Schedule a Free Visit or Live WhatsApp Video Tour"):
+            with st.form(key=f"vis_{item['id']}"):
+                v1, v2 = st.columns(2)
+                vn = v1.text_input("Your Name *", value=curr_user["full_name"] if curr_user else "")
+                vp = v2.text_input("Mobile *", value=curr_user["phone"] if curr_user else "")
+                vt = st.selectbox("Visit Mode", ["In-Person Visit / Trial", "WhatsApp Live Video Tour"])
+                v3, v4 = st.columns(2)
+                vd = v3.date_input("Preferred Date", min_value=date.today())
+                vs = v4.selectbox("Time Slot", ["10:00 AM - 12:00 PM", "2:00 PM - 4:00 PM", "5:00 PM - 7:00 PM"])
+                if st.form_submit_button("Confirm Free Visit", use_container_width=True):
+                    if vn.strip() and vp.strip():
+                        vref = create_visit({"listing_id": item["id"], "listing_title": item["title"], "city": item["city"], "visitor_name": vn.strip(), "visitor_phone": vp.strip(), "visit_type": vt, "visit_date": str(vd), "visit_slot": vs})
+                        st.success(f"Visit Scheduled! Ref: **{vref}** on {vd} ({vs}).")
 
 
 # ==================== PAGES ====================
@@ -1050,15 +1300,23 @@ if current_page == "admin":
             users = [dict(r) for r in conn.execute("SELECT id, full_name, email, phone, role, business_category, organization_name, city, referral_code, referred_by, referrals_count, reward_coins FROM users ORDER BY id DESC").fetchall()]
         all_lst = get_listings()
         all_bk = get_bookings()
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Users", len(users)); m2.metric("Listings", len(all_lst)); m3.metric("Bookings", len(all_bk))
+        all_rep = get_reports()
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Users", len(users)); m2.metric("Listings", len(all_lst)); m3.metric("Bookings", len(all_bk)); m4.metric("Open Reports", sum(1 for r in all_rep if r["status"] == "Open"))
         if users:
             st.dataframe(pd.DataFrame(users), use_container_width=True, hide_index=True)
             st.download_button("📥 Download Users CSV", pd.DataFrame(users).to_csv(index=False).encode("utf-8"), "NearNest_Users.csv", "text/csv")
+        if all_rep:
+            st.markdown("#### 🚩 User Reports")
+            for rep in all_rep:
+                rc1, rc2 = st.columns([3.5, 1])
+                rc1.write(f"**{rep['listing_title']}** — {rep['reason']} ({rep['status']}) | {rep['details']}")
+                if rep["status"] == "Open" and rc2.button("Resolve", key=f"res_{rep['id']}", use_container_width=True):
+                    resolve_report(rep["id"]); st.rerun()
         st.markdown("#### Manage Listings")
         for lst in all_lst:
             a1, a2, a3 = st.columns([3, 1, 1])
-            a1.write(f"**{lst['title']}** ({lst['city']}) — ₹{lst['price']:,}")
+            a1.write(f"**{lst['title']}** ({lst['category']} • {lst['city']}) — ₹{lst['price']:,}")
             if a2.button("Unverify" if lst.get("is_verified") else "✔ Verify", key=f"adm_v_{lst['id']}", use_container_width=True):
                 set_listing_verified(lst["id"], not bool(lst.get("is_verified"))); st.rerun()
             if a3.button("Delete", key=f"adm_d_{lst['id']}", use_container_width=True):
@@ -1073,9 +1331,9 @@ elif current_page == "checkout":
 
 elif current_page == "home":
     if not curr_user and not st.session_state.welcome_dismissed:
-        st.markdown(f'<div class="nn-hero"><span class="nn-hero-kicker">🏡 NEARNEST INDIA</span><div class="nn-hero-title">Find Trusted Stays & Services</div><div class="nn-hero-sub">Verified hostels, PGs, homestyle tiffins & daily essentials — book with 50% advance.</div><div class="nn-hero-btns"><a href="{make_url("home", extra={"hero": "explore"})}" target="_self" class="nn-hero-btn-gold">🔍 Explore Near You</a><a href="{make_url("account", extra={"hero": "partner"})}" target="_self" class="nn-hero-btn-ghost">🚀 List Business</a></div></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="nn-hero"><span class="nn-hero-kicker">🏡 NEARNEST INDIA</span><div class="nn-hero-title">Find Trusted Stays & Services</div><div class="nn-hero-sub">Verified hostels, PGs, gyms, homestyle tiffins & daily essentials — book with 50% advance.</div><div class="nn-hero-btns"><a href="{make_url("home", extra={"hero": "explore"})}" target="_self" class="nn-hero-btn-gold">🔍 Explore Near You</a><a href="{make_url("account", extra={"hero": "partner"})}" target="_self" class="nn-hero-btn-ghost">🚀 List Business</a><a href="{make_url("help", sub="roommates")}" target="_self" class="nn-hero-btn-ghost">🤝 Find Roommate</a></div></div>', unsafe_allow_html=True)
     sc1, sc2 = st.columns([2.4, 1.1])
-    search_text = sc1.text_input("Search", placeholder="Search hostels, rooms, tiffin, bikes...", label_visibility="collapsed")
+    search_text = sc1.text_input("Search", placeholder="Search hostels, gyms, rooms, tiffin, bikes...", label_visibility="collapsed")
     selected_city = sc2.selectbox("City", get_cities(), label_visibility="collapsed")
     cats_html = "".join(f'<a href="{make_url("home", cat=c)}" target="_self" class="nn-cat-item {"active" if selected_cat == c else ""}"><div class="nn-cat-circle">{CATEGORY_META[c][0]}</div><div class="nn-cat-label">{CATEGORY_META[c][1]}</div></a>' for c in CATEGORIES)
     st.markdown(f'<div class="nn-cat-scroll">{cats_html}</div>', unsafe_allow_html=True)
@@ -1091,10 +1349,14 @@ elif current_page == "categories":
     st.subheader("All Categories")
     tiles = "".join(f'<a href="{make_url("home", cat=c)}" target="_self" class="nn-cat-tile"><div class="nn-cat-tile-icon">{CATEGORY_META[c][0]}</div><div class="nn-cat-tile-name">{c}</div></a>' for c in CATEGORIES[1:])
     st.markdown(f'<div class="nn-cat-grid">{tiles}</div>', unsafe_allow_html=True)
+    st.subheader("Quick Tools")
+    q_links = [("🎁", "Refer & Earn 1,500", make_url("refer")), ("🤝", "Roommate Finder", make_url("help", sub="roommates")), ("✨", "Smart Finder", make_url("help", sub="ai")), ("⚖️", "Compare Places", make_url("help", sub="compare")), ("📖", "Guide & Support", make_url("help", sub="guide")), ("❤️", f"Saved ({wish_count})", make_url("help", sub="saved"))]
+    st.markdown('<div class="nn-cat-grid">' + "".join(f'<a href="{u}" target="_self" class="nn-cat-tile"><div class="nn-cat-tile-icon">{ic}</div><div class="nn-cat-tile-name">{nm}</div></a>' for ic, nm, u in q_links) + '</div>', unsafe_allow_html=True)
 
 elif current_page == "orders":
     st.subheader("My Orders & Bookings")
-    bks = get_bookings(curr_user["email"] if curr_user else "")
+    sk = st.text_input("Search Bookings by Email or Mobile", value=curr_user["email"] if curr_user else "")
+    bks = get_bookings(sk)
     if not bks:
         st.info("No bookings yet.")
     for bk in bks:
@@ -1105,6 +1367,13 @@ elif current_page == "orders":
             c2.download_button("📄 Receipt", generate_receipt_text(bk), f"NearNest_{bk['booking_ref']}.txt", key=f"rec_{bk['id']}", use_container_width=True)
             if bk.get("owner_phone"):
                 c2.link_button("📲 WhatsApp Slip", build_whatsapp_booking_slip_url(bk["owner_phone"], bk.get("owner_name") or "Owner", bk, bk["booking_ref"]), use_container_width=True)
+    st.divider()
+    st.subheader("Scheduled Visits & Video Tours")
+    v_list = get_visits()
+    if v_list:
+        st.dataframe(pd.DataFrame(v_list), use_container_width=True, hide_index=True)
+    else:
+        st.caption("No scheduled visits yet.")
 
 elif current_page == "refer":
     st.markdown(f'<div class="nn-hero"><span class="nn-hero-kicker">🎁 REFERRAL FESTIVAL</span><div class="nn-hero-title">Refer & Earn {REFERRER_BONUS_COINS:,} Coins!</div><div class="nn-hero-sub">You get <b>{REFERRER_BONUS_COINS:,} Coins</b> on every verified signup & your friend gets <b>{REFEREE_WELCOME_COINS} Extra Coins</b> instantly!</div></div>', unsafe_allow_html=True)
@@ -1123,7 +1392,7 @@ elif current_page == "refer":
         c1.metric("Friends Joined", refs); c2.metric("Referral Coins", f"🪙 {refs * REFERRER_BONUS_COINS:,}"); c3.metric("Wallet Coins", f"🪙 {coins:,}")
         render_coins_milestone_card(coins)
         st.text_input("Your Shareable Referral Link", value=link)
-        wa_msg = f"Heyyy, just found something amazing 😍\n\n🏡 *NearNest* Referral Festival is live!\nVerified Hostels, Rooms, PGs, Tiffins & Bike Rentals.\n\n🎁 You get *{REFEREE_WELCOME_COINS} Extra Bonus Coins* when you join!\n💰 I earn *{REFERRER_BONUS_COINS:,} Coins* too!\n🔑 Referral Code: *{code}*\n\nHave a look 👉 {link}"
+        wa_msg = f"Heyyy, just found something amazing 😍\n\n🏡 *NearNest* Referral Festival is live!\nVerified Hostels, Rooms, Gyms, PGs, Tiffins & Bike Rentals.\n\n🎁 You get *{REFEREE_WELCOME_COINS} Extra Bonus Coins* when you join!\n💰 I earn *{REFERRER_BONUS_COINS:,} Coins* too!\n🔑 Referral Code: *{code}*\n\nHave a look 👉 {link}"
         st.link_button(f"📲 Share on WhatsApp (Earn {REFERRER_BONUS_COINS:,} Coins)", f"https://wa.me/?text={urllib.parse.quote(wa_msg)}", type="primary", use_container_width=True)
 
 elif current_page == "help":
@@ -1136,16 +1405,16 @@ elif current_page == "help":
         st.markdown("#### 1. Customer Roadmap (4 Simple Steps)")
         st.markdown(
             f'<div class="nn-step-card"><b>1. Browse by City & Category:</b> Pick your city, swipe categories, or tap quick filters.</div>'
-            f'<div class="nn-step-card"><b>2. View Details & Contact Owner:</b> Check room plans, live available slots, UPI ID, and WhatsApp.</div>'
+            f'<div class="nn-step-card"><b>2. View Details & Contact Owner:</b> Check room/gym plans, live available slots, UPI ID, and WhatsApp.</div>'
             f'<div class="nn-step-card"><b>3. Pay 50% Advance Safely:</b> Confirm with owner, pay direct UPI, and send WhatsApp booking slip.</div>'
             f'<div class="nn-step-card"><b>4. Earn Coins:</b> +{REFEREE_WELCOME_COINS} Welcome, +{REFERRER_BONUS_COINS:,} Referral, +50 Booking, +25 Review.</div>',
             unsafe_allow_html=True,
         )
         st.markdown("#### 2. Business & Property Owner Roadmap (3 Simple Steps)")
         st.markdown(
-            '<div class="nn-step-card"><b>1. Create Owner Account:</b> Open Account → choose <b>Business / Property Owner</b> → select your Category & Specialty → verify OTP. (You can also have a separate Customer account with the same Gmail!)</div>'
-            '<div class="nn-step-card"><b>2. Add Listing in 3 Steps:</b> Add photos, plans, available beds/slots, address & direct UPI ID.</div>'
-            '<div class="nn-step-card"><b>3. Manage Orders & Slots:</b> Update slots with 1-tap + / - buttons and approve customer bookings in Orders.</div>',
+            '<div class="nn-step-card"><b>1. Create Owner Account:</b> Open Account → choose <b>Business / Property Owner</b> → select Category (Gym, Hostel, Tiffin, etc.) & Specialty → verify OTP.</div>'
+            '<div class="nn-step-card"><b>2. Publish Your Business in 3 Steps:</b> Right after signup (or via <b>➕ Add Listing</b>), upload cover & gallery photos, add plans/prices, timings, amenities, address & direct UPI ID.</div>'
+            '<div class="nn-step-card"><b>3. Manage Slots & Orders:</b> Update slots with 1-tap + / - buttons and approve customer orders in Partner Hub.</div>',
             unsafe_allow_html=True,
         )
         st.markdown("#### 3. Safety & Priority Support")
@@ -1155,7 +1424,12 @@ elif current_page == "help":
             unsafe_allow_html=True,
         )
     elif active_sub == "ai":
-        q = st.text_input("What are you looking for?", placeholder="e.g. Boys hostel, Tiffin...")
+        st.subheader("NearNest Smart Finder")
+        qp_cols = st.columns(4)
+        for idx, (lbl, val) in enumerate([("Boys Hostel", "Boys hostel"), ("Girls Hostel", "Girls hostel"), ("Gym", "Gym fitness"), ("Tiffin", "Tiffin mess")]):
+            if qp_cols[idx].button(lbl, key=f"qp_ai_{idx}", use_container_width=True):
+                st.session_state.ai_preset_query = val; st.rerun()
+        q = st.text_input("What are you looking for?", value=st.session_state.ai_preset_query, placeholder="e.g. Boys hostel under 7000, Gym, Tiffin...")
         loc = st.text_input("City / Area", value=curr_user["city"] if curr_user else "")
         if st.button("Find Best Matches", type="primary", use_container_width=True):
             msg, matches = run_smart_assistant(q, loc, get_listings())
@@ -1163,13 +1437,47 @@ elif current_page == "help":
             for m in matches:
                 render_front_card(m, prefix="ai")
     elif active_sub == "roommates":
-        for rp in get_roommate_posts():
+        st.subheader("🤝 Roommate & Flatmate Finder")
+        st.caption("Connect with verified students & professionals to split rent and security deposits.")
+        with st.expander("➕ Post 'Looking for a Roommate'", expanded=False):
+            stays = [l for l in get_listings() if l["category"] in ["Room", "Flat", "PG", "Boys Hostel", "Girls Hostel"]]
+            if stays:
+                opts = {f"{l['title']} ({l['city']} - ₹{l['price']:,})": l for l in stays}
+                with st.form("rm_post_form"):
+                    sel_p = st.selectbox("Select Property *", list(opts.keys()))
+                    r1, r2 = st.columns(2)
+                    rn = r1.text_input("Your Name *", value=curr_user["full_name"] if curr_user else "")
+                    rp = r2.text_input("WhatsApp Number *", value=curr_user["phone"] if curr_user else "", placeholder="+9198XXXXXXXX")
+                    ro = st.text_input("College / Company *", placeholder="e.g. LPU / TCS")
+                    rb = st.number_input("Monthly Budget Share (₹) *", 1000, 100000, 4000, 500)
+                    rpr = st.text_input("Preferences *", placeholder="Pure Veg, Non-smoker, Tidy habits")
+                    if st.form_submit_button("Publish Roommate Request", type="primary", use_container_width=True):
+                        if rn.strip() and rp.strip() and ro.strip():
+                            ch = opts[sel_p]
+                            add_roommate_post({"listing_id": ch["id"], "listing_title": ch["title"], "city": ch["city"], "seeker_name": rn.strip(), "seeker_phone": rp.strip(), "occupation": ro.strip(), "budget_share": int(rb), "preferences": rpr.strip()})
+                            st.success("Roommate request published!"); st.rerun()
+                        else:
+                            st.error("Please fill all required (*) fields.")
+        rm_city = st.selectbox("Filter Roommates by City", get_cities(), key="rm_city_f")
+        rm_list = get_roommate_posts(rm_city)
+        if not rm_list:
+            st.info("No roommate posts in this city yet. Tap '➕ Post Looking for a Roommate' above!")
+        for rp in rm_list:
             with st.container(border=True):
-                st.write(f"**{rp['seeker_name']}** ({rp['city']}) — ₹{rp['budget_share']:,}/mo • {rp['preferences']}")
+                rc1, rc2 = st.columns([3, 1])
+                rc1.markdown(f"<span class='badge-navy'>{rp['city']}</span> <span class='badge-gold'>Share: ₹{rp['budget_share']:,}/mo</span>", unsafe_allow_html=True)
+                rc1.markdown(f"**{rp['seeker_name']}** — *{rp['occupation']}*")
+                rc1.caption(f"Property: {rp['listing_title']} | Preferences: {rp['preferences']}")
+                c_ph = "".join(ch for ch in rp["seeker_phone"] if ch.isdigit())
+                rc2.link_button("💬 WhatsApp", f"https://wa.me/{c_ph}", use_container_width=True)
     elif active_sub == "compare":
+        st.subheader("⚖️ Compare Places Side-by-Side")
         all_p = get_listings()
-        if len(all_p) >= 2:
-            st.table(pd.DataFrame([{"Name": p["title"], "City": p["city"], "Price": f"₹{p['price']:,}"} for p in all_p[:4]]))
+        pmap = {f"{p['title']} ({p['city']} - ₹{p['price']:,})": p for p in all_p}
+        sel_c = st.multiselect("Select 2 to 4 places", list(pmap.keys()), default=list(pmap.keys())[:2] if len(pmap) >= 2 else [], max_selections=4)
+        if len(sel_c) >= 2:
+            rows = [{"Name": pmap[k]["title"], "Category": pmap[k]["category"], "City": pmap[k]["city"], "Price": f"₹{pmap[k]['price']:,} ({pmap[k]['price_unit']})", "Slots": pmap[k].get("available_slots", 5), "Included": pmap[k]["whats_included"]} for k in sel_c]
+            st.table(pd.DataFrame(rows).set_index("Name"))
     else:
         saved = [x for x in get_listings() if x["id"] in wishlist_ids]
         if not saved:
@@ -1187,7 +1495,7 @@ elif current_page == "account":
 
         if st.session_state.auth_view == "login":
             with st.form("login_form"):
-                st.caption("Same Gmail se aap Customer aur Owner dono alag login kar sakte hain.")
+                st.caption("Same Gmail se aap Customer aur Owner dono alag login kar sakte hain. (ethosweb6@gmail.com: Unlimited access)")
                 st.caption("Demo Owner: `owner@nearnest.in` / `owner123` • Demo Customer: `customer@nearnest.in` / `user123`")
                 l_role = st.radio("Log In As *", ["Customer", "Business / Property Owner"], horizontal=True)
                 le = st.text_input("Email Address *", placeholder="name@gmail.com")
@@ -1199,11 +1507,11 @@ elif current_page == "account":
                     else:
                         other_r = "Business / Property Owner" if l_role == "Customer" else "Customer"
                         if authenticate_user(le, lp, role=other_r):
-                            st.warning(f"This password belongs to your **{other_r}** account. Select **{other_r}** above to log in.")
+                            st.warning(f"This password belongs to your **{other_r}** account. Select **{other_r}** above.")
                         else:
                             st.error("Invalid email, password, or account type.")
             with st.expander("Forgot Password? Reset via OTP"):
-                fp_role = st.radio("Account Type to Reset", ["Customer", "Business / Property Owner"], horizontal=True, key="fp_role")
+                fp_role = st.radio("Account Type", ["Customer", "Business / Property Owner"], horizontal=True, key="fp_role")
                 fp_e = st.text_input("Registered Email", key="fp_e")
                 if st.button("Send Reset OTP", key="fp_send"):
                     fu = get_user_by_email(fp_e, role=fp_role)
@@ -1230,7 +1538,7 @@ elif current_page == "account":
             with st.container(border=True):
                 if step == 1:
                     st.markdown("#### Choose Your Account Type")
-                    st.caption("💡 Tip: Ek hi Gmail se aap **1 Customer** aur **1 Business / Property Owner** dono alag accounts bana sakte hain!")
+                    st.caption("💡 Ek hi Gmail se **1 Customer** aur **1 Owner** account bana sakte hain (`ethosweb6@gmail.com` has unlimited access).")
                     rc1, rc2 = st.columns(2)
                     is_cust_sel = st.session_state.su_role_val == "Customer"
                     if rc1.button("🎓 Find Stays & Services\n(Customer)", type="primary" if is_cust_sel else "secondary", use_container_width=True):
@@ -1244,13 +1552,7 @@ elif current_page == "account":
                     if st.session_state.su_role_val == "Business / Property Owner":
                         st.markdown("##### 🏢 Business Details (Aap Kya Offer / Sale Karte Hain?)")
                         def_idx = CATEGORIES[1:].index(st.session_state.su_biz_cat_val) if st.session_state.su_biz_cat_val in CATEGORIES[1:] else 0
-                        bcat = st.selectbox(
-                            "Select Your Business / Service Category *",
-                            CATEGORIES[1:],
-                            index=def_idx,
-                            format_func=lambda c: f"{CATEGORY_META[c][0]} {c}",
-                            key="su_bcat_sel",
-                        )
+                        bcat = st.selectbox("Select Your Business / Service Category *", CATEGORIES[1:], index=def_idx, format_func=lambda c: f"{CATEGORY_META[c][0]} {c}", key="su_bcat_sel")
                         spec_opts = OWNER_SPECIALTY_OPTIONS.get(bcat, ["Standard Service"])
                         spec_idx = spec_opts.index(st.session_state.su_spec_val) if st.session_state.su_spec_val in spec_opts else 0
                         spec = st.selectbox(f"{bcat} Specialty *", spec_opts, index=spec_idx, key="su_spec_sel")
@@ -1268,13 +1570,9 @@ elif current_page == "account":
                         elif st.session_state.su_role_val == "Business / Property Owner" and not org.strip():
                             st.error(f"Please enter your {bcat} Business / Property Name.")
                         else:
-                            st.session_state.su_name_val = sn.strip()
-                            st.session_state.su_city_val = sc.strip()
-                            st.session_state.su_biz_cat_val = bcat
-                            st.session_state.su_org_val = org.strip()
-                            st.session_state.su_spec_val = spec
-                            st.session_state.su_step = 2
-                            st.rerun()
+                            st.session_state.su_name_val = sn.strip(); st.session_state.su_city_val = sc.strip()
+                            st.session_state.su_biz_cat_val = bcat; st.session_state.su_org_val = org.strip(); st.session_state.su_spec_val = spec
+                            st.session_state.su_step = 2; st.rerun()
 
                 elif step == 2:
                     st.markdown(f"#### Set Your DP ({st.session_state.su_role_val})")
@@ -1296,7 +1594,7 @@ elif current_page == "account":
                     if s_ref.strip():
                         found_ref = find_referrer_by_code(s_ref)
                         if found_ref:
-                            st.success(f"✔ Valid Referral Code by {found_ref['full_name']}! You'll get +{REFEREE_WELCOME_COINS} extra coins & they'll get +{REFERRER_BONUS_COINS:,} coins.")
+                            st.success(f"✔ Valid Referral Code by {found_ref['full_name']}! (+{REFEREE_WELCOME_COINS} extra coins for you, +{REFERRER_BONUS_COINS:,} for them)")
                         else:
                             st.warning("⚠️ Referral code not found.")
 
@@ -1316,7 +1614,7 @@ elif current_page == "account":
                         ent = st.text_input("Enter 6-Digit OTP *", max_chars=6, key="su3_otp_in")
                         if st.button("🎉 Verify & Launch Profile", type="primary", use_container_width=True):
                             if ent.strip() == st.session_state.pending_otp:
-                                ok, msg = register_user(
+                                ok, msg, new_uid = register_user(
                                     st.session_state.su_name_val, s_em, s_ph, st.session_state.su_role_val, s_pw,
                                     city=st.session_state.su_city_val,
                                     business_category=st.session_state.su_biz_cat_val,
@@ -1325,13 +1623,15 @@ elif current_page == "account":
                                     profile_dp=st.session_state.su_dp_data,
                                 )
                                 if ok:
-                                    ref_ok, _ = apply_referral_reward(s_ref, s_em, new_user_role=st.session_state.su_role_val)
+                                    ref_ok, _ = apply_referral_reward(s_ref, s_em, new_user_id=new_uid)
                                     if ref_ok:
                                         st.session_state.incoming_ref = ""
                                     st.session_state.pending_otp = None; st.session_state.su_step = 1
-                                    u_new = authenticate_user(s_em, s_pw, role=st.session_state.su_role_val)
+                                    u_new = get_user_by_id(new_uid) if new_uid else authenticate_user(s_em, s_pw, role=st.session_state.su_role_val)
                                     if u_new:
                                         st.query_params["s"] = u_new["session_token"]
+                                        if u_new["role"] == "Business / Property Owner":
+                                            st.query_params["sub"] = "list"
                                     st.rerun()
                                 else:
                                     st.error(msg)
@@ -1357,7 +1657,9 @@ elif current_page == "account":
         if is_owner and active_sub == "listings":
             my_props = get_listings(owner_email_filter=curr_user["email"])
             if not my_props:
-                st.info("No listings yet. Tap **➕ Add Listing** above to publish your first property/service!")
+                st.info("You haven't added your business listing yet! Tap **➕ Add Listing** above to upload your photos, prices, timings & UPI ID so customers can see it on Home.")
+                if st.button("🚀 Add My Business Listing Now →", type="primary", use_container_width=True):
+                    st.query_params["sub"] = "list"; st.rerun()
             for mp in my_props:
                 with st.container(border=True):
                     st.markdown(f"**{mp['title']}** ({mp['category']} • {mp['city']}) — 👁️ {mp.get('views_count', 0)} views {availability_badge_html(mp)}", unsafe_allow_html=True)
@@ -1368,20 +1670,23 @@ elif current_page == "account":
                     if sl3.button("➕ 1", key=f"add_sl_{mp['id']}", use_container_width=True):
                         adjust_listing_slots(mp["id"], 1); st.rerun()
                     sl4.link_button("👁️ Preview", make_url("checkout", item_id=mp["id"]), use_container_width=True)
-                    with st.expander("✏️ Edit Price, Plans & UPI"):
+                    with st.expander("✏️ Edit Price, Plans, UPI, Video Tour & Address"):
                         e1, e2, e3, e4 = st.columns(4)
                         nst = e1.selectbox("Status", ["Available", "Sold Out / Full"], index=0 if mp["status"] == "Available" else 1, key=f"st_{mp['id']}")
                         npr = e2.number_input("Price (₹)", value=int(mp["price"]), step=50, key=f"pr_{mp['id']}")
                         ndel = e3.checkbox("Delivery", value=bool(mp["online_delivery"]), key=f"dl_{mp['id']}")
                         ndisc = e4.checkbox("Discount", value=bool(mp["allow_discount"]), key=f"ad_{mp['id']}")
-                        npct = st.number_input("Discount %", 0, 80, int(mp["discount_percent"]), 5, disabled=not ndisc, key=f"dp_{mp['id']}")
+                        e5, e6 = st.columns(2)
+                        npct = e5.number_input("Discount %", 0, 80, int(mp["discount_percent"]), 5, disabled=not ndisc, key=f"dp_{mp['id']}")
+                        nvid = e6.text_input("Video Tour URL", value=mp.get("video_tour_url", ""), key=f"vd_{mp['id']}")
                         nvars = st.text_area("Plans (Name: Price)", value=format_variants_text(mp.get("variants") or []), height=80, key=f"vr_{mp['id']}")
                         nupi = st.text_input("Owner UPI ID", value=mp.get("owner_upi", ""), key=f"up_{mp['id']}")
+                        naddr = st.text_input("Full Address", value=mp["full_address"], key=f"ad_{mp['id']}")
                         if st.button("Save Updates", key=f"sv_{mp['id']}", type="primary", use_container_width=True):
-                            update_listing_owner_controls(mp["id"], nst, int(npr), ndisc, int(npct), ndel, owner_upi=nupi, variants=parse_variants_text(nvars))
+                            update_listing_owner_controls(mp["id"], nst, int(npr), ndisc, int(npct), ndel, full_address=naddr, owner_upi=nupi, variants=parse_variants_text(nvars), video_tour_url=nvid)
                             st.success("Updated live!"); st.rerun()
 
-        # ---- OWNER: INCOMING ORDERS ----
+        # ---- OWNER: INCOMING ORDERS & VISITS ----
         elif is_owner and active_sub == "inbox":
             st.subheader("Incoming Customer Orders")
             obks = get_owner_bookings(curr_user["email"])
@@ -1393,6 +1698,9 @@ elif current_page == "account":
                     ic1, ic2 = st.columns([2, 1])
                     ic1.write(f"**Customer:** {obk['customer_name']} ({obk['customer_phone']}) | **Plan:** {obk.get('selected_variant') or 'Standard'}")
                     ic1.write(f"**Paid:** ₹{obk['paid_amount']:,} | **Due:** ₹{obk['remaining_amount']:,} | **UTR:** `{obk.get('utr_number') or 'Pending'}`")
+                    if obk.get("payment_screenshot"):
+                        with ic1.expander("View Payment Screenshot"):
+                            st.image(obk["payment_screenshot"], use_container_width=True)
                     with ic2:
                         if obk.get("booking_status") == "Pending Verification":
                             if st.button("✔ Approve", key=f"app_{obk['id']}", type="primary", use_container_width=True):
@@ -1401,64 +1709,106 @@ elif current_page == "account":
                                 update_booking_status(obk["id"], "Declined"); st.rerun()
                         c_ph = "".join(ch for ch in obk["customer_phone"] if ch.isdigit())
                         st.link_button("💬 WhatsApp", f"https://wa.me/{c_ph}", use_container_width=True)
+            st.divider()
+            st.subheader("Scheduled Visits & Video Tours")
+            o_vis = get_owner_visits(curr_user["email"])
+            if o_vis:
+                st.dataframe(pd.DataFrame(o_vis), use_container_width=True, hide_index=True)
+            else:
+                st.caption("No visit requests yet.")
 
         # ---- OWNER: ANALYTICS ----
         elif is_owner and active_sub == "analytics":
             st.subheader("Business Analytics")
             my_props = get_listings(owner_email_filter=curr_user["email"])
             my_bks = get_owner_bookings(curr_user["email"])
-            a1, a2, a3 = st.columns(3)
+            conf_bks = [b for b in my_bks if b.get("booking_status") == "Confirmed"]
+            a1, a2, a3, a4 = st.columns(4)
             a1.metric("Listings", len(my_props))
             a2.metric("Total Views", sum(int(p.get("views_count", 0)) for p in my_props))
             a3.metric("Total Orders", len(my_bks))
+            a4.metric("Confirmed Value", f"₹{sum(int(b['total_amount']) for b in conf_bks):,}")
 
-        # ---- OWNER: 3-STEP ADD LISTING WIZARD ----
+        # ---- OWNER: FULL 3-STEP ADD LISTING WIZARD (GYM / HOSTEL / TIFFIN / ETC.) ----
         elif is_owner and active_sub == "list":
             w_step = st.session_state.wiz_step
-            st.markdown(f'<div class="nn-stepper"><div class="nn-step-dot {"done" if w_step > 1 else "active"}">1. Basics & Photos</div><div class="nn-step-dot {"done" if w_step > 2 else ("active" if w_step == 2 else "")}">2. Plans & Slots</div><div class="nn-step-dot {"active" if w_step == 3 else ""}">3. Address & UPI</div></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="nn-stepper"><div class="nn-step-dot {"done" if w_step > 1 else "active"}">1. Name & Photos</div><div class="nn-step-dot {"done" if w_step > 2 else ("active" if w_step == 2 else "")}">2. Plans, Timings & Menu</div><div class="nn-step-dot {"active" if w_step == 3 else ""}">3. Address, Map & UPI</div></div>', unsafe_allow_html=True)
             with st.container(border=True):
                 if w_step == 1:
+                    st.markdown("#### Step 1 of 3: Business Name, Cover Photo & Description")
                     default_owner_cat = curr_user.get("business_category") if curr_user.get("business_category") in CATEGORIES[1:] else st.session_state.wiz_cat
-                    chosen_cat = st.selectbox("Category *", CATEGORIES[1:], index=CATEGORIES[1:].index(default_owner_cat))
+                    chosen_cat = st.selectbox("Business / Service Category *", CATEGORIES[1:], index=CATEGORIES[1:].index(default_owner_cat), format_func=lambda c: f"{CATEGORY_META[c][0]} {c}")
                     if chosen_cat != st.session_state.wiz_cat:
                         tpl = CATEGORY_TEMPLATES.get(chosen_cat, CATEGORY_TEMPLATES["Room"])
                         st.session_state.wiz_cat = chosen_cat; st.session_state.wiz_price = tpl["price"]; st.session_state.wiz_unit = tpl["unit"]
-                        st.session_state.wiz_slots = tpl["slots"]; st.session_state.wiz_variants_txt = tpl["variants_default"]
-                        st.session_state.wiz_included = tpl["included"]; st.session_state.wiz_amenities = tpl["amenities"]; st.rerun()
-                    w_title = st.text_input("Business / Property Title *", value=st.session_state.wiz_title or curr_user.get("organization_name", ""))
-                    w_files = st.file_uploader("Upload Real Photos", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True)
-                    if st.button("Next: Plans & Pricing →", type="primary", use_container_width=True):
+                        st.session_state.wiz_deposit = tpl["deposit"]; st.session_state.wiz_slots = tpl["slots"]
+                        st.session_state.wiz_variants_txt = tpl["variants_default"]; st.session_state.wiz_included = tpl["included"]
+                        st.session_state.wiz_extra = tpl["extra_default"]; st.session_state.wiz_amenities = tpl["amenities"]; st.rerun()
+                    tpl = CATEGORY_TEMPLATES.get(st.session_state.wiz_cat, CATEGORY_TEMPLATES["Room"])
+                    w_title = st.text_input(f"{st.session_state.wiz_cat} Name (Shows on Front Card) *", value=st.session_state.wiz_title or curr_user.get("organization_name", ""), placeholder=tpl["name_ph"])
+                    w_desc = st.text_area("Short Description (About your Gym / Hostel / Service)", value=st.session_state.wiz_desc, placeholder="Describe equipment, trainers, rooms, or food quality...", height=75)
+                    w_vid = st.text_input("Short Video Tour URL (Optional — YouTube Shorts / Reel)", value=st.session_state.wiz_video, placeholder="https://youtube.com/shorts/...")
+                    w_files = st.file_uploader("Upload Front Cover & Gallery Photos (First photo shows on Home Card)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True)
+                    if st.button("Next: Plans, Timings & Amenities →", type="primary", use_container_width=True):
                         if not w_title.strip():
-                            st.error("Please enter title.")
+                            st.error("Please enter your business/property title.")
                         else:
-                            st.session_state.wiz_title = w_title.strip()
+                            st.session_state.wiz_title = w_title.strip(); st.session_state.wiz_desc = w_desc.strip(); st.session_state.wiz_video = w_vid.strip()
                             if w_files:
                                 st.session_state.wiz_photos = [encode_image_file(f) for f in w_files]
                             st.session_state.wiz_step = 2; st.rerun()
+
                 elif w_step == 2:
-                    p1, p2, p3 = st.columns(3)
-                    w_pr = p1.number_input("Price (₹) *", 0, value=int(st.session_state.wiz_price), step=50)
-                    w_un = p2.text_input("Unit *", value=st.session_state.wiz_unit)
-                    w_sl = p3.number_input("Available Slots *", 1, 200, int(st.session_state.wiz_slots))
-                    w_vars = st.text_area("Plans (Plan Name: Price)", value=st.session_state.wiz_variants_txt, height=85)
-                    w_inc = st.text_input("What's Included *", value=st.session_state.wiz_included)
+                    tpl = CATEGORY_TEMPLATES.get(st.session_state.wiz_cat, CATEGORY_TEMPLATES["Room"])
+                    st.markdown(f"#### Step 2 of 3: Pricing, Plans, Amenities & Highlights ({st.session_state.wiz_cat})")
+                    p1, p2, p3, p4 = st.columns(4)
+                    w_pr = p1.number_input("Starting Price (₹) *", 0, value=int(st.session_state.wiz_price), step=50)
+                    w_un = p2.text_input("Price Unit *", value=st.session_state.wiz_unit)
+                    w_dp = p3.number_input("Deposit (₹)", 0, value=int(st.session_state.wiz_deposit), step=250)
+                    w_sl = p4.number_input("Available Slots / Beds *", 1, 200, int(st.session_state.wiz_slots))
+                    w_vars = st.text_area("Membership / Room Plans (One per line — Name: Price)", value=st.session_state.wiz_variants_txt, height=90)
+                    w_inc = st.text_input("What's Included (Shows on Front Card) *", value=st.session_state.wiz_included)
+                    w_ext = st.text_input(tpl["extra_label"], value=st.session_state.wiz_extra)
+                    w_amn = st.text_input("Amenities (comma-separated)", value=st.session_state.wiz_amenities)
+
+                    if st.session_state.wiz_cat in FOOD_MENU_CATEGORIES:
+                        with st.expander("🍱 Customize Weekly Menu (Mon–Sat) & Sunday Special"):
+                            mc = st.columns(2)
+                            for i, day_n in enumerate(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]):
+                                st.session_state.wiz_menu[day_n] = mc[i % 2].text_input(day_n, value=st.session_state.wiz_menu.get(day_n, DEFAULT_WEEKLY_MENU[day_n]), key=f"wm_{day_n}")
+                            st.session_state.wiz_sunday = st.text_input("🌟 Sunday Special", value=st.session_state.wiz_sunday)
+
                     b1, b2 = st.columns(2)
                     if b1.button("← Back", use_container_width=True):
                         st.session_state.wiz_step = 1; st.rerun()
-                    if b2.button("Next: Address & UPI →", type="primary", use_container_width=True):
-                        st.session_state.wiz_price = int(w_pr); st.session_state.wiz_unit = w_un.strip(); st.session_state.wiz_slots = int(w_sl)
-                        st.session_state.wiz_variants_txt = w_vars; st.session_state.wiz_included = w_inc.strip(); st.session_state.wiz_step = 3; st.rerun()
+                    if b2.button("Next: Address, Map & UPI →", type="primary", use_container_width=True):
+                        st.session_state.wiz_price = int(w_pr); st.session_state.wiz_unit = w_un.strip(); st.session_state.wiz_deposit = int(w_dp)
+                        st.session_state.wiz_slots = int(w_sl); st.session_state.wiz_variants_txt = w_vars; st.session_state.wiz_included = w_inc.strip()
+                        st.session_state.wiz_extra = w_ext.strip(); st.session_state.wiz_amenities = w_amn.strip(); st.session_state.wiz_step = 3; st.rerun()
+
                 else:
+                    tpl = CATEGORY_TEMPLATES.get(st.session_state.wiz_cat, CATEGORY_TEMPLATES["Room"])
+                    st.markdown("#### Step 3 of 3: Address, Google Maps Pin, Discount & Direct UPI")
                     l1, l2, l3 = st.columns(3)
                     w_st = l1.text_input("State *", value="Punjab")
                     w_ct = l2.text_input("City *", value=curr_user.get("city") or "Phagwara")
-                    w_lc = l3.text_input("Locality *", placeholder="e.g. Law Gate")
-                    w_ad = st.text_input("Full Address *", placeholder="Street, Landmark, PIN")
-                    w_upi = st.text_input("Your Direct UPI ID *", placeholder="yourname@okicici")
+                    w_lc = l3.text_input("Locality / Landmark *", placeholder="e.g. Law Gate")
+                    w_ad = st.text_input("Full Street Address *", placeholder="Building No, Street, Landmark, PIN")
+                    m1, m2 = st.columns(2)
+                    w_lat = m1.number_input("Latitude (Google Maps)", value=float(st.session_state.biz_lat), format="%.6f")
+                    w_lng = m2.number_input("Longitude (Google Maps)", value=float(st.session_state.biz_lng), format="%.6f")
+                    u1, u2 = st.columns([1, 1.5])
+                    w_upi = u1.text_input("Your Direct UPI ID *", placeholder="yourname@okicici")
+                    w_pnote = u2.text_input("Payment Instructions", value=tpl["pay_note"])
+                    d1, d2, d3 = st.columns(3)
+                    w_del = d1.checkbox("Doorstep Delivery", value=bool(tpl["delivery"]))
+                    w_disc = d2.checkbox("Offer Discount", value=True)
+                    w_pct = d3.number_input("Discount %", 0, 80, 10, 5, disabled=not w_disc)
+
                     b1, b2 = st.columns(2)
                     if b1.button("← Back", use_container_width=True):
                         st.session_state.wiz_step = 2; st.rerun()
-                    if b2.button("🚀 Publish Live", type="primary", use_container_width=True):
+                    if b2.button("🚀 Publish Listing Live on Home", type="primary", use_container_width=True):
                         if w_ct.strip() and w_lc.strip() and w_ad.strip() and w_upi.strip():
                             parsed_v = parse_variants_text(st.session_state.wiz_variants_txt)
                             add_listing({
@@ -1466,19 +1816,24 @@ elif current_page == "account":
                                 "state": w_st.strip(), "city": w_ct.strip(), "locality": w_lc.strip(),
                                 "full_address": w_ad.strip(), "price": parsed_v[0]["price"] if parsed_v else st.session_state.wiz_price,
                                 "price_unit": st.session_state.wiz_unit, "deposit": st.session_state.wiz_deposit,
-                                "allow_discount": 1, "discount_percent": 10, "online_delivery": 0,
-                                "variants": parsed_v, "owner_name": curr_user["full_name"], "owner_phone": curr_user["phone"],
+                                "allow_discount": w_disc, "discount_percent": int(w_pct), "online_delivery": w_del,
+                                "weekly_menu": st.session_state.wiz_menu if st.session_state.wiz_cat in FOOD_MENU_CATEGORIES else {},
+                                "sunday_special": st.session_state.wiz_sunday.strip() if st.session_state.wiz_cat in FOOD_MENU_CATEGORIES else "",
+                                "extra_details": st.session_state.wiz_extra, "variants": parsed_v,
+                                "owner_name": curr_user["full_name"], "owner_phone": curr_user["phone"],
                                 "owner_email": curr_user["email"], "owner_upi": w_upi.strip(),
-                                "available_slots": st.session_state.wiz_slots, "latitude": st.session_state.biz_lat,
-                                "longitude": st.session_state.biz_lng, "amenities": [x.strip() for x in st.session_state.wiz_amenities.split(",") if x.strip()],
+                                "payment_instructions": w_pnote.strip(), "available_slots": st.session_state.wiz_slots,
+                                "video_tour_url": st.session_state.wiz_video, "latitude": w_lat, "longitude": w_lng,
+                                "amenities": [x.strip() for x in st.session_state.wiz_amenities.split(",") if x.strip()],
                                 "whats_included": st.session_state.wiz_included,
-                                "photos": st.session_state.wiz_photos or ["https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?w=800"],
-                                "description": f"Verified {st.session_state.wiz_cat} in {w_lc.strip()}, {w_ct.strip()}.",
+                                "photos": st.session_state.wiz_photos or ["https://images.unsplash.com/photo-1534438327276-14e5300c3a48?w=800"],
+                                "description": st.session_state.wiz_desc or f"Verified {st.session_state.wiz_cat} in {w_lc.strip()}, {w_ct.strip()}.",
                             })
-                            st.session_state.wiz_step = 1; st.session_state.wiz_title = ""; st.session_state.wiz_photos = []
+                            st.session_state.wiz_step = 1; st.session_state.wiz_title = ""; st.session_state.wiz_desc = ""; st.session_state.wiz_photos = []
+                            st.success("🎉 Published live on NearNest Home!")
                             st.query_params["sub"] = "listings"; st.rerun()
                         else:
-                            st.error("Please fill City, Locality, Address & UPI ID.")
+                            st.error("Please fill City, Locality, Address & Direct UPI ID.")
 
         # ---- PROFILE (CUSTOMER & OWNER) ----
         if active_sub == "profile":
