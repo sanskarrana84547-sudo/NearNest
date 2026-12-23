@@ -982,34 +982,60 @@ def get_or_create_referral_code(user: Dict) -> str:
         return code
 
 
-def apply_referral_reward(ref_code_input: str, new_user_email: str) -> tuple[bool, str]:
+def find_referrer_by_code(ref_code_input: str) -> Optional[Dict]:
     code = (ref_code_input or "").strip().upper()
     if not code:
-        return False, ""
+        return None
     with get_connection() as conn:
-        referrer = None
         for r in conn.execute("SELECT * FROM users").fetchall():
             rd = dict(r)
             saved_c = (rd.get("referral_code") or "").strip().upper()
             pfx = "".join(ch for ch in (rd.get("full_name") or "NN").upper() if ch.isalpha())[:4] or "NEAR"
             auto_c = f"NN{pfx}{rd['id']}8"
             if code in (saved_c, auto_c):
-                referrer = rd
-                break
-        if not referrer:
-            return False, "Invalid referral code"
-        if referrer["email"].strip().lower() == new_user_email.strip().lower():
-            return False, "Self-referral not allowed"
+                return rd
+    return None
+
+
+def find_referrer_by_code(ref_code_input: str) -> Optional[Dict]:
+    code = (ref_code_input or "").strip().upper()
+    if not code:
+        return None
+    with get_connection() as conn:
+        for r in conn.execute("SELECT * FROM users").fetchall():
+            rd = dict(r)
+            saved_c = (rd.get("referral_code") or "").strip().upper()
+            pfx = "".join(ch for ch in (rd.get("full_name") or "NN").upper() if ch.isalpha())[:4] or "NEAR"
+            auto_c = f"NN{pfx}{rd['id']}8"
+            if code in (saved_c, auto_c):
+                return rd
+    return None
+
+
+def apply_referral_reward(ref_code_input: str, new_user_email: str) -> tuple[bool, str]:
+    code = (ref_code_input or "").strip().upper()
+    if not code:
+        return False, ""
+    referrer = find_referrer_by_code(code)
+    if not referrer:
+        return False, "Referral code not found."
+    if referrer["email"].strip().lower() == new_user_email.strip().lower():
+        return False, "Self-referral is not allowed."
+    with get_connection() as conn:
+        # Credit +1,500 Coins to Referrer
         conn.execute(
-            "UPDATE users SET reward_coins = reward_coins + ?, referrals_count = COALESCE(referrals_count, 0) + 1 WHERE id = ?",
+            "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referrals_count = COALESCE(referrals_count, 0) + 1 WHERE id = ?",
             (REFERRER_BONUS_COINS, referrer["id"]),
         )
+        # Credit +100 Extra Referral Bonus Coins to New User (Total 200 Coins)
         conn.execute(
-            "UPDATE users SET referred_by = ? WHERE LOWER(email) = ?",
-            (code, new_user_email.strip().lower()),
+            "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referred_by = ? WHERE LOWER(email) = ?",
+            (REFEREE_WELCOME_COINS, code, new_user_email.strip().lower()),
         )
         conn.commit()
-        return True, referrer["full_name"]
+    return True, referrer["full_name"]
+
+
 
 
 def get_cities() -> List[str]:
@@ -2160,8 +2186,11 @@ def make_url(
         params["sub"] = sub
     if item_id is not None:
         params["id"] = str(item_id)
-    if include_session and session_token:
+      if include_session and session_token:
         params["s"] = session_token
+    if not session_token and st.session_state.get("incoming_ref"):
+        params["ref"] = st.session_state.incoming_ref
+
     if extra:
         params.update(extra)
     return "?" + urllib.parse.urlencode(params)
@@ -3713,12 +3742,20 @@ elif current_page == "account":
                     s_ph = st.text_input("WhatsApp / Mobile Number *", placeholder="+9198XXXXXXXX", key="su3_phone")
                     s_em = st.text_input("Email Address *", placeholder="name@gmail.com", key="su3_email")
                     s_pw = st.text_input("Create a Password *", type="password", placeholder="Min 4 characters", key="su3_pass")
+                    if "su3_ref" not in st.session_state and st.session_state.get("incoming_ref"):
+                        st.session_state["su3_ref"] = st.session_state["incoming_ref"]
                     s_ref = st.text_input(
-                        f"Referral Code (Optional — Friend gets {REFERRER_BONUS_COINS:,} Coins, You get {REFEREE_WELCOME_COINS})",
-                        value=st.session_state.get("incoming_ref", ""),
+                        f"Referral Code (Optional — Friend gets +{REFERRER_BONUS_COINS:,} Coins, You get +{REFEREE_WELCOME_COINS} Extra Coins)",
                         placeholder="e.g. NNRAHU18",
                         key="su3_ref",
                     )
+                    if s_ref.strip():
+                        found_ref = find_referrer_by_code(s_ref)
+                        if found_ref:
+                            st.success(f"✔ Valid Referral Code by {found_ref['full_name']}! You'll get +{REFEREE_WELCOME_COINS} extra coins & they'll get +{REFERRER_BONUS_COINS:,} coins.")
+                        else:
+                            st.warning("⚠️ Referral code not found. Double-check the code or leave it blank.")
+
 
                     if st.button("📩 Send 6-Digit Verification OTP", use_container_width=True):
                         is_valid, val_msg = validate_real_email(s_em)
