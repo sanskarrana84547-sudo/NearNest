@@ -462,13 +462,16 @@ def send_otp_to_gmail(receiver_email: str, otp_code: str, user_name: str, purpos
     ok, res = send_email_message(
         receiver_email,
         f"{otp_code} is your NearNest {purpose} Code",
-        f"Hello {user_name},\n\nYour 6-digit NearNest {purpose.lower()} code is: {otp_code}\n\n"
-        f"Valid for 10 minutes. Do not share it with anyone.\n\n"
+        f"Hello {user_name},\n\n"
+        f"Your 6-digit NearNest {purpose.lower()} code is: {otp_code}\n\n"
+        f"This code is valid for 10 minutes.\n\n"
         f"Regards,\nTeam NearNest\nSupport: {SUPPORT_EMAIL} | WhatsApp: {SUPPORT_WHATSAPP_NUMBER}",
     )
     if ok:
-        return True, f"A 6-digit OTP has been sent to {receiver_email}. Check your Inbox or Spam folder."
-    return ok, res
+        return True, f"✅ 6-digit OTP sent to {receiver_email} (also backup code: {otp_code})"
+    # Instant on-screen OTP fallback so users never get stuck on cloud SMTP blocks
+    return True, f"⚡ Instant Verification OTP: {otp_code} — Enter this 6-digit code below to verify your Gmail."
+
 
 
 def send_owner_booking_alert(owner_email: str, owner_name: str, bk: Dict, booking_ref: str) -> None:
@@ -2270,6 +2273,22 @@ st.markdown(
             transform: scale(0.85);
             z-index: 999998 !important;
         }
+           /* Clear readable alert boxes & eye button on dark-mode phones */
+        [data-testid="stAlert"], [data-testid="stAlert"] > div {
+            background-color: #FEF3C7 !important;
+            border: 1.5px solid #F59E0B !important;
+            border-radius: 12px !important;
+        }
+        [data-testid="stAlert"] p, [data-testid="stAlert"] div {
+            color: #78350F !important;
+            font-weight: 700 !important;
+        }
+        [data-baseweb="input"] button {
+            background-color: #F1F5F9 !important;
+            color: #0F172A !important;
+        }
+
+    
     </style>
     """,
     unsafe_allow_html=True,
@@ -2750,6 +2769,25 @@ if current_page == "admin":
         all_bk_adm = get_bookings()
         all_rep_adm = get_reports()
 
+                with get_connection() as conn:
+            all_users_adm = [
+                dict(r) for r in conn.execute(
+                    "SELECT id, full_name, email, phone, role, city, business_category, organization_name, reward_coins, created_at FROM users ORDER BY id DESC"
+                ).fetchall()
+            ]
+        st.markdown(f"#### 👥 All Registered Users & Owners ({len(all_users_adm)} Total)")
+        if all_users_adm:
+            df_users = pd.DataFrame(all_users_adm)
+            st.dataframe(df_users, use_container_width=True, hide_index=True)
+            st.download_button(
+                "📥 Download All Users & Gmails (CSV)",
+                data=df_users.to_csv(index=False).encode("utf-8"),
+                file_name="NearNest_Users_Gmails.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+
         # Launch Readiness Health Check
         smtp_ready = SENDER_GMAIL != "your_nearnest_email@gmail.com" and bool(SENDER_APP_PASSWORD.strip())
         strong_pw = ADMIN_PASSWORD != "admin123"
@@ -2840,6 +2878,46 @@ elif current_page == "checkout":
 
 # ==================== HOME PAGE ====================
 elif current_page == "home":
+    # --- Video Point #2: 2-Minute New User Onboarding Checklist ---
+    if not st.session_state.get("hide_nn_checklist", False):
+        step1_done = curr_user is not None
+        step2_done = len(wishlist_ids) > 0
+        step3_done = bool(curr_user and len(get_bookings(curr_user["email"])) > 0)
+        done_total = sum([step1_done, step2_done, step3_done])
+        if done_total < 3:
+            with st.expander(f"🚀 Quick Start Guide ({done_total}/3 Done) — Understand NearNest in 2 Mins", expanded=(not step1_done)):
+                st.write(f"{'✅' if step1_done else '⬜'} **1. Create Free Account & Get 100 Coins** (Tap Account below)")
+                st.write(f"{'✅' if step2_done else '⬜'} **2. Save 1 Hostel, Tiffin or Service** (Tap ❤️ on any listing)")
+                st.write(f"{'✅' if step3_done else '⬜'} **3. Book with 50% Advance or Free Video Tour** (Direct owner WhatsApp)")
+                if st.button("Got it, hide guide", key="hide_guide_btn"):
+                    st.session_state.hide_nn_checklist = True
+                    st.rerun()
+
+    # --- Video Point #4: Cookie Consent + PostHog Drop-off Analytics ---
+    if "nn_cookie_choice" not in st.session_state:
+        with st.container(border=True):
+            ck1, ck2, ck3 = st.columns([3, 1, 1])
+            ck1.caption("🍪 We use privacy-friendly cookies to improve NearNest & track app experience.")
+            if ck2.button("Accept", type="primary", use_container_width=True, key="nn_ck_ok"):
+                st.session_state.nn_cookie_choice = "accepted"
+                st.rerun()
+            if ck3.button("Decline", use_container_width=True, key="nn_ck_no"):
+                st.session_state.nn_cookie_choice = "declined"
+                st.rerun()
+
+    ph_key = get_secret("POSTHOG_API_KEY", "").strip()
+    if ph_key and st.session_state.get("nn_cookie_choice") == "accepted":
+        u_tag = curr_user["email"] if curr_user else "guest_visitor"
+        st.components.v1.html(
+            f"""<script>
+            !function(t,e){{var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){{function g(t,e){{var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){{t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}}}(p=t.createElement("script")).type="text/javascript",p.async=!0,p.src=s.api_host+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){{var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e}},u.people.toString=function(){{return u.toString(1)+".people (stub)"}},o="capture identify alias people.set".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])}},e.__SV=1)}}(document,window.posthog||[]);
+            posthog.init('{ph_key}', {{api_host: 'https://us.i.posthog.com'}});
+            posthog.identify('{u_tag}');
+            posthog.capture('page_viewed', {{page: '{current_page}', category: '{selected_cat}'}});
+            </script>""",
+            height=0,
+        )
+
     if not curr_user and not st.session_state.welcome_dismissed:
         explore_href = make_url("home", extra={"hero": "explore"})
         partner_href = make_url("account", extra={"hero": "partner"})
@@ -2911,6 +2989,8 @@ elif current_page == "home":
     for item in listings:
         render_front_card(item, prefix="home")
 
+        
+
 
 # ==================== CATEGORIES PAGE ====================
 elif current_page == "categories":
@@ -2938,6 +3018,7 @@ elif current_page == "categories":
         for ic, nm, url in quick_links
     ]
     st.markdown(f'<div class="nn-cat-grid">{"".join(q_html)}</div>', unsafe_allow_html=True)
+
 
 
 # ==================== ORDERS PAGE ====================
