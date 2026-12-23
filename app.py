@@ -299,7 +299,7 @@ def render_dp_studio(current_dp: str, key_prefix: str) -> str:
     return dp_src
 
 
-# ==================== DATABASE ====================
+# ==================== DATABASE (SUPPORTS 1 GMAIL = 1 CUSTOMER + 1 OWNER) ====================
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_NAME)
     conn.row_factory = sqlite3.Row
@@ -314,21 +314,38 @@ def _safe_add_column(conn: sqlite3.Connection, table: str, col_def: str) -> None
         pass
 
 
+USERS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_name TEXT NOT NULL, email TEXT NOT NULL, phone TEXT NOT NULL,
+    role TEXT NOT NULL, password_hash TEXT NOT NULL, city TEXT DEFAULT 'Phagwara',
+    business_category TEXT DEFAULT '', specialty TEXT DEFAULT '', organization_name TEXT DEFAULT '',
+    profile_dp TEXT DEFAULT '', bio TEXT DEFAULT '', reward_coins INTEGER DEFAULT 100,
+    referral_code TEXT DEFAULT '', referred_by TEXT DEFAULT '', referrals_count INTEGER DEFAULT 0,
+    session_token TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(email, role)
+)
+"""
+
+
 def init_db() -> None:
     with get_connection() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                full_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, phone TEXT NOT NULL,
-                role TEXT NOT NULL, password_hash TEXT NOT NULL, city TEXT DEFAULT 'Phagwara',
-                business_category TEXT DEFAULT '', specialty TEXT DEFAULT '', organization_name TEXT DEFAULT '',
-                profile_dp TEXT DEFAULT '', bio TEXT DEFAULT '', reward_coins INTEGER DEFAULT 100,
-                referral_code TEXT DEFAULT '', referred_by TEXT DEFAULT '', referrals_count INTEGER DEFAULT 0,
-                session_token TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
+        # Auto-migrate old users table from UNIQUE(email) -> UNIQUE(email, role) without losing data
+        tbl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
+        if tbl_row and "UNIQUE(email, role)" not in (tbl_row["sql"] or ""):
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            old_cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+            conn.execute("ALTER TABLE users RENAME TO users_legacy_backup;")
+            conn.execute(USERS_TABLE_SQL)
+            new_cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+            common = [c for c in old_cols if c in new_cols]
+            col_csv = ", ".join(common)
+            conn.execute(f"INSERT OR IGNORE INTO users ({col_csv}) SELECT {col_csv} FROM users_legacy_backup;")
+            conn.execute("DROP TABLE users_legacy_backup;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+        else:
+            conn.execute(USERS_TABLE_SQL)
+
         for col in ["session_token TEXT DEFAULT ''", "referral_code TEXT DEFAULT ''", "referred_by TEXT DEFAULT ''", "referrals_count INTEGER DEFAULT 0"]:
             _safe_add_column(conn, "users", col)
         conn.execute("CREATE TABLE IF NOT EXISTS wishlists (id INTEGER PRIMARY KEY AUTOINCREMENT, user_key TEXT NOT NULL, listing_id INTEGER NOT NULL, UNIQUE(user_key, listing_id))")
@@ -391,12 +408,22 @@ def register_user(full_name: str, email: str, phone: str, role: str, password: s
             conn.commit()
         return True, "Account created successfully!"
     except sqlite3.IntegrityError:
-        return False, "This email address is already registered. Please log in."
+        other_role = "Business / Property Owner" if role == "Customer" else "Customer"
+        return False, f"This email already has a '{role}' account. Please Log In — or you can create a '{other_role}' account with this Gmail!"
 
 
-def authenticate_user(email: str, password: str) -> Optional[Dict]:
+def authenticate_user(email: str, password: str, role: Optional[str] = None) -> Optional[Dict]:
     with get_connection() as conn:
-        row = conn.execute("SELECT * FROM users WHERE email = ? AND password_hash = ?", (email.strip().lower(), hash_password(password))).fetchone()
+        if role:
+            row = conn.execute(
+                "SELECT * FROM users WHERE LOWER(email) = ? AND password_hash = ? AND role = ?",
+                (email.strip().lower(), hash_password(password), role),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM users WHERE LOWER(email) = ? AND password_hash = ?",
+                (email.strip().lower(), hash_password(password)),
+            ).fetchone()
         if not row:
             return None
         user = dict(row)
@@ -407,15 +434,21 @@ def authenticate_user(email: str, password: str) -> Optional[Dict]:
         return user
 
 
-def get_user_by_email(email: str) -> Optional[Dict]:
+def get_user_by_email(email: str, role: Optional[str] = None) -> Optional[Dict]:
     with get_connection() as conn:
-        row = conn.execute("SELECT * FROM users WHERE email = ?", (email.strip().lower(),)).fetchone()
+        if role:
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ? AND role = ?", (email.strip().lower(), role)).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email.strip().lower(),)).fetchone()
         return dict(row) if row else None
 
 
-def reset_user_password(email: str, new_password: str) -> bool:
+def reset_user_password(email: str, new_password: str, role: Optional[str] = None) -> bool:
     with get_connection() as conn:
-        cur = conn.execute("UPDATE users SET password_hash = ? WHERE email = ?", (hash_password(new_password), email.strip().lower()))
+        if role:
+            cur = conn.execute("UPDATE users SET password_hash = ? WHERE LOWER(email) = ? AND role = ?", (hash_password(new_password), email.strip().lower(), role))
+        else:
+            cur = conn.execute("UPDATE users SET password_hash = ? WHERE LOWER(email) = ?", (hash_password(new_password), email.strip().lower()))
         conn.commit()
         return cur.rowcount > 0
 
@@ -468,9 +501,12 @@ def update_user_profile(user_id: int, full_name: str, phone: str, city: str, bus
         conn.commit()
 
 
-def adjust_coins(email: str, delta: int) -> None:
+def adjust_coins(email: str, delta: int, user_id: Optional[int] = None) -> None:
     with get_connection() as conn:
-        conn.execute("UPDATE users SET reward_coins = MAX(0, reward_coins + ?) WHERE LOWER(email) = ?", (delta, email.strip().lower()))
+        if user_id is not None:
+            conn.execute("UPDATE users SET reward_coins = MAX(0, reward_coins + ?) WHERE id = ?", (delta, user_id))
+        else:
+            conn.execute("UPDATE users SET reward_coins = MAX(0, reward_coins + ?) WHERE LOWER(email) = ?", (delta, email.strip().lower()))
         conn.commit()
 
 
@@ -502,7 +538,7 @@ def find_referrer_by_code(ref_code_input: str) -> Optional[Dict]:
     return None
 
 
-def apply_referral_reward(ref_code_input: str, new_user_email: str) -> tuple[bool, str]:
+def apply_referral_reward(ref_code_input: str, new_user_email: str, new_user_role: str = "") -> tuple[bool, str]:
     code = (ref_code_input or "").strip().upper()
     if not code:
         return False, ""
@@ -516,10 +552,16 @@ def apply_referral_reward(ref_code_input: str, new_user_email: str) -> tuple[boo
             "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referrals_count = COALESCE(referrals_count, 0) + 1 WHERE id = ?",
             (REFERRER_BONUS_COINS, referrer["id"]),
         )
-        conn.execute(
-            "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referred_by = ? WHERE LOWER(email) = ?",
-            (REFEREE_WELCOME_COINS, code, new_user_email.strip().lower()),
-        )
+        if new_user_role:
+            conn.execute(
+                "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referred_by = ? WHERE LOWER(email) = ? AND role = ?",
+                (REFEREE_WELCOME_COINS, code, new_user_email.strip().lower(), new_user_role),
+            )
+        else:
+            conn.execute(
+                "UPDATE users SET reward_coins = COALESCE(reward_coins, 0) + ?, referred_by = ? WHERE LOWER(email) = ?",
+                (REFEREE_WELCOME_COINS, code, new_user_email.strip().lower()),
+            )
         conn.commit()
     return True, referrer["full_name"]
 
@@ -645,31 +687,6 @@ def get_listings(state: str = "All States", city: str = "All Cities", category: 
         return [_hydrate_listing(r) for r in conn.execute(q, p).fetchall()]
 
 
-def calculate_booking_discount(base_total: int, item: Dict, promo_code: str, redeem_10k_coins: bool = False, redeem_coins: bool = False) -> tuple[int, str, int]:
-    total_disc, labels = 0, []
-    if item.get("allow_discount", 0) and int(item.get("discount_percent", 0)) > 0:
-        total_disc += int((base_total * int(item["discount_percent"])) / 100)
-        labels.append(f"Owner {item['discount_percent']}% Off")
-    code = promo_code.strip().upper()
-    if code in PROMO_CODES:
-        rule = PROMO_CODES[code]
-        rem = max(0, base_total - total_disc)
-        total_disc += int((rem * rule["value"]) / 100) if rule["type"] == "percent" else min(rem, rule["value"])
-        labels.append(code)
-    coins_used = 0
-    if redeem_10k_coins:
-        rem = max(0, base_total - total_disc)
-        cd = int((rem * COINS_REWARD_DISCOUNT_PCT) / 100)
-        if cd > 0:
-            total_disc += cd; coins_used = COINS_REWARD_TARGET; labels.append("10,000 Coins (15% OFF)")
-    elif redeem_coins:
-        rem = max(0, base_total - total_disc)
-        cd = min(rem, 50)
-        if cd > 0:
-            total_disc += cd; coins_used = 100; labels.append("100 Coins (-₹50)")
-    return min(base_total, total_disc), " + ".join(labels), coins_used
-
-
 def create_booking(booking_data: Dict, owner_email: str = "", owner_name: str = "") -> str:
     ref = f"NN-{uuid.uuid4().hex[:6].upper()}"
     with get_connection() as conn:
@@ -707,52 +724,11 @@ def get_owner_bookings(owner_email: str) -> List[Dict]:
         return [dict(r) for r in conn.execute("SELECT b.*, l.category as listing_category FROM bookings b INNER JOIN listings l ON b.listing_id = l.id WHERE LOWER(l.owner_email) = ? ORDER BY b.id DESC", (owner_email.strip().lower(),)).fetchall()]
 
 
-def get_owner_visits(owner_email: str) -> List[Dict]:
-    with get_connection() as conn:
-        return [dict(r) for r in conn.execute("SELECT v.* FROM visits v INNER JOIN listings l ON v.listing_id = l.id WHERE LOWER(l.owner_email) = ? ORDER BY v.id DESC", (owner_email.strip().lower(),)).fetchall()]
-
-
-def create_visit(visit_data: Dict) -> str:
-    ref = f"VIS-{uuid.uuid4().hex[:5].upper()}"
-    with get_connection() as conn:
-        conn.execute("INSERT INTO visits (visit_ref, listing_id, listing_title, city, visitor_name, visitor_phone, visit_type, visit_date, visit_slot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (ref, visit_data["listing_id"], visit_data["listing_title"], visit_data["city"], visit_data["visitor_name"], visit_data["visitor_phone"], visit_data["visit_type"], visit_data["visit_date"], visit_data["visit_slot"]))
-        conn.commit()
-    return ref
-
-
-def get_visits() -> List[Dict]:
-    with get_connection() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM visits ORDER BY id DESC").fetchall()]
-
-
-def add_roommate_post(data: Dict) -> None:
-    with get_connection() as conn:
-        conn.execute("INSERT INTO roommates (listing_id, listing_title, city, seeker_name, seeker_phone, occupation, budget_share, preferences) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (data["listing_id"], data["listing_title"], data["city"], data["seeker_name"], data["seeker_phone"], data["occupation"], data["budget_share"], data["preferences"]))
-        conn.commit()
-
-
 def get_roommate_posts(city_filter: str = "All Cities") -> List[Dict]:
     with get_connection() as conn:
         if city_filter != "All Cities":
             return [dict(r) for r in conn.execute("SELECT * FROM roommates WHERE city = ? ORDER BY id DESC", (city_filter,)).fetchall()]
         return [dict(r) for r in conn.execute("SELECT * FROM roommates ORDER BY id DESC").fetchall()]
-
-
-def create_report(listing_id: int, listing_title: str, reporter_name: str, reason: str, details: str) -> None:
-    with get_connection() as conn:
-        conn.execute("INSERT INTO reports (listing_id, listing_title, reporter_name, reason, details) VALUES (?, ?, ?, ?, ?)", (listing_id, listing_title, reporter_name.strip(), reason, details.strip()))
-        conn.commit()
-
-
-def get_reports() -> List[Dict]:
-    with get_connection() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM reports ORDER BY id DESC").fetchall()]
-
-
-def resolve_report(report_id: int) -> None:
-    with get_connection() as conn:
-        conn.execute("UPDATE reports SET status = 'Resolved' WHERE id = ?", (report_id,))
-        conn.commit()
 
 
 def get_upi_qr_url(amount: int, note_ref: str, upi_id: str = "", payee_name: str = "NearNest India") -> str:
@@ -774,19 +750,6 @@ def generate_receipt_text(bk: Dict) -> str:
     )
 
 
-def get_reviews(listing_id: int) -> List[Dict]:
-    with get_connection() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM reviews WHERE listing_id = ? ORDER BY id DESC", (listing_id,)).fetchall()]
-
-
-def add_review(listing_id: int, user_name: str, rating: int, comment: str, user_email: str = "") -> None:
-    with get_connection() as conn:
-        conn.execute("INSERT INTO reviews (listing_id, user_name, rating, comment) VALUES (?, ?, ?, ?)", (listing_id, user_name, rating, comment))
-        conn.commit()
-    if user_email:
-        adjust_coins(user_email, 25)
-
-
 def run_smart_assistant(user_query: str, location_hint: str, listings: List[Dict]) -> tuple[str, List[Dict]]:
     q_low = f"{user_query} {location_hint}".lower()
     scored = []
@@ -805,17 +768,15 @@ def run_smart_assistant(user_query: str, location_hint: str, listings: List[Dict
 init_db()
 defaults = {
     "welcome_dismissed": False, "pending_otp": None, "pending_otp_email": "", "reset_otp": None, "reset_email": "",
-    "incoming_ref": "", "biz_lat": 31.253600, "biz_lng": 75.703700, "ai_preset_query": "", "viewed_ids": set(),
-    "just_created_name": "", "just_created_role": "", "qf_offers": False, "qf_under5k": False, "qf_delivery": False,
-    "qf_verified": False, "auth_view": "signup", "su_step": 1, "su_role_val": "Customer", "su_name_val": "",
-    "su_city_val": "Phagwara", "su_dp_data": DEFAULT_AVATAR, "su_biz_cat_val": "Boys Hostel", "su_org_val": "",
-    "su_spec_val": "Veg & Non-Veg", "wiz_step": 1, "wiz_cat": "Boys Hostel", "wiz_title": "", "wiz_video": "",
-    "wiz_photos": [], "wiz_price": 5800, "wiz_unit": "per month", "wiz_deposit": 2500, "wiz_slots": 5,
+    "reset_role": "Customer", "incoming_ref": "", "biz_lat": 31.253600, "biz_lng": 75.703700, "ai_preset_query": "",
+    "viewed_ids": set(), "qf_offers": False, "qf_under5k": False, "qf_delivery": False, "qf_verified": False,
+    "auth_view": "signup", "su_step": 1, "su_role_val": "Customer", "su_name_val": "", "su_city_val": "Phagwara",
+    "su_dp_data": DEFAULT_AVATAR, "su_biz_cat_val": "Boys Hostel", "su_org_val": "", "su_spec_val": "Veg & Non-Veg",
+    "wiz_step": 1, "wiz_cat": "Boys Hostel", "wiz_title": "", "wiz_photos": [], "wiz_price": 5800,
+    "wiz_unit": "per month", "wiz_deposit": 2500, "wiz_slots": 5,
     "wiz_variants_txt": CATEGORY_TEMPLATES["Boys Hostel"]["variants_default"],
     "wiz_included": CATEGORY_TEMPLATES["Boys Hostel"]["included"],
-    "wiz_extra": CATEGORY_TEMPLATES["Boys Hostel"]["extra_default"],
     "wiz_amenities": CATEGORY_TEMPLATES["Boys Hostel"]["amenities"],
-    "wiz_menu": dict(DEFAULT_WEEKLY_MENU), "wiz_sunday": "Shahi Paneer & Gulab Jamun",
 }
 for k, v in defaults.items():
     if k not in st.session_state:
@@ -846,12 +807,10 @@ if selected_cat not in CATEGORIES:
     selected_cat = "All Categories"
 sub_tab, checkout_id_str, session_token = qp.get("sub", ""), qp.get("id", ""), qp.get("s", "")
 curr_user = get_user_by_token(session_token) if session_token else None
-user_key = curr_user["email"] if curr_user else "guest"
+user_key = f"{curr_user['email']}_{curr_user['role']}" if curr_user else "guest"
 wishlist_ids = get_wishlist_ids(user_key)
 wish_count = len(wishlist_ids)
 coins_display = curr_user["reward_coins"] if curr_user else 100
-owner_dps_map = get_all_owner_dps()
-ratings_map = get_all_rating_stats()
 
 
 def make_url(
@@ -973,7 +932,7 @@ st.markdown(
 avatar_src = (curr_user.get("profile_dp") or DEFAULT_AVATAR) if curr_user else DEFAULT_AVATAR
 greeting_name = f"Hello, {curr_user['full_name'].split()[0]}" if curr_user else "NearNest"
 city_lbl = curr_user["city"] if curr_user else "Stays & Local Services"
-role_pill = " • Partner" if (curr_user and curr_user["role"] == "Business / Property Owner") else ""
+role_pill = f" • Partner ({curr_user.get('business_category') or 'Owner'})" if (curr_user and curr_user["role"] == "Business / Property Owner") else ""
 acc_btn_label = f"🪙 {coins_display:,}" if curr_user else "Log In"
 acc_btn_class = "nn-icon-btn" if curr_user else "nn-icon-btn-dark"
 
@@ -1088,7 +1047,7 @@ if current_page == "admin":
     st.subheader("🛡️ NearNest Private Admin Console")
     if st.text_input("Admin Password", type="password") == ADMIN_PASSWORD:
         with get_connection() as conn:
-            users = [dict(r) for r in conn.execute("SELECT id, full_name, email, phone, role, city, referral_code, referred_by, referrals_count, reward_coins FROM users ORDER BY id DESC").fetchall()]
+            users = [dict(r) for r in conn.execute("SELECT id, full_name, email, phone, role, business_category, organization_name, city, referral_code, referred_by, referrals_count, reward_coins FROM users ORDER BY id DESC").fetchall()]
         all_lst = get_listings()
         all_bk = get_bookings()
         m1, m2, m3 = st.columns(3)
@@ -1182,7 +1141,14 @@ elif current_page == "help":
             f'<div class="nn-step-card"><b>4. Earn Coins:</b> +{REFEREE_WELCOME_COINS} Welcome, +{REFERRER_BONUS_COINS:,} Referral, +50 Booking, +25 Review.</div>',
             unsafe_allow_html=True,
         )
-        st.markdown("#### 2. Safety & Priority Support")
+        st.markdown("#### 2. Business & Property Owner Roadmap (3 Simple Steps)")
+        st.markdown(
+            '<div class="nn-step-card"><b>1. Create Owner Account:</b> Open Account → choose <b>Business / Property Owner</b> → select your Category & Specialty → verify OTP. (You can also have a separate Customer account with the same Gmail!)</div>'
+            '<div class="nn-step-card"><b>2. Add Listing in 3 Steps:</b> Add photos, plans, available beds/slots, address & direct UPI ID.</div>'
+            '<div class="nn-step-card"><b>3. Manage Orders & Slots:</b> Update slots with 1-tap + / - buttons and approve customer bookings in Orders.</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown("#### 3. Safety & Priority Support")
         st.markdown(
             f'<div class="nn-warn-card"><b>⚠️ Safety Rules:</b> Confirm availability before paying advance; never share OTP or UPI PIN.</div>'
             f'<div class="nn-owner-support-card"><b>🛡️ Direct Support:</b> WhatsApp <a href="https://wa.me/{SUPPORT_WHATSAPP_DIGITS}" target="_blank">{SUPPORT_WHATSAPP_NUMBER}</a> • Email <a href="mailto:{SUPPORT_EMAIL}">{SUPPORT_EMAIL}</a></div>',
@@ -1214,99 +1180,166 @@ elif current_page == "help":
 elif current_page == "account":
     if not curr_user:
         m1, m2 = st.columns(2)
-        if m1.button("✨ Create Account", type="primary" if st.session_state.auth_view == "signup" else "secondary", use_container_width=True):
+        if m1.button("✨ Create Account (3 Easy Steps)", type="primary" if st.session_state.auth_view == "signup" else "secondary", use_container_width=True):
             st.session_state.auth_view = "signup"; st.rerun()
         if m2.button("🔑 Log In", type="primary" if st.session_state.auth_view == "login" else "secondary", use_container_width=True):
             st.session_state.auth_view = "login"; st.rerun()
 
         if st.session_state.auth_view == "login":
             with st.form("login_form"):
+                st.caption("Same Gmail se aap Customer aur Owner dono alag login kar sakte hain.")
                 st.caption("Demo Owner: `owner@nearnest.in` / `owner123` • Demo Customer: `customer@nearnest.in` / `user123`")
-                le = st.text_input("Email"); lp = st.text_input("Password", type="password")
+                l_role = st.radio("Log In As *", ["Customer", "Business / Property Owner"], horizontal=True)
+                le = st.text_input("Email Address *", placeholder="name@gmail.com")
+                lp = st.text_input("Password *", type="password")
                 if st.form_submit_button("Log In", type="primary", use_container_width=True):
-                    u = authenticate_user(le, lp)
+                    u = authenticate_user(le, lp, role=l_role)
                     if u:
                         st.query_params["s"] = u["session_token"]; st.rerun()
                     else:
-                        st.error("Invalid credentials.")
+                        other_r = "Business / Property Owner" if l_role == "Customer" else "Customer"
+                        if authenticate_user(le, lp, role=other_r):
+                            st.warning(f"This password belongs to your **{other_r}** account. Select **{other_r}** above to log in.")
+                        else:
+                            st.error("Invalid email, password, or account type.")
             with st.expander("Forgot Password? Reset via OTP"):
+                fp_role = st.radio("Account Type to Reset", ["Customer", "Business / Property Owner"], horizontal=True, key="fp_role")
                 fp_e = st.text_input("Registered Email", key="fp_e")
                 if st.button("Send Reset OTP", key="fp_send"):
-                    fu = get_user_by_email(fp_e)
+                    fu = get_user_by_email(fp_e, role=fp_role)
                     if fu:
                         rotp = str(random.randint(100000, 999999))
-                        st.session_state.reset_otp = rotp; st.session_state.reset_email = fu["email"]
+                        st.session_state.reset_otp = rotp; st.session_state.reset_email = fu["email"]; st.session_state.reset_role = fp_role
                         _, msg_r = send_otp_to_gmail(fu["email"], rotp, fu["full_name"], "Password Reset")
                         st.success(msg_r)
                     else:
-                        st.error("Email not found.")
-                if st.session_state.reset_otp and st.session_state.reset_email == fp_e.strip().lower():
+                        st.error(f"No '{fp_role}' account found with this email.")
+                if st.session_state.reset_otp and st.session_state.reset_email == fp_e.strip().lower() and st.session_state.reset_role == fp_role:
                     ro = st.text_input("Enter 6-Digit OTP", max_chars=6, key="fp_o")
                     rpw = st.text_input("New Password", type="password", key="fp_p")
                     if st.button("Reset Password", type="primary", key="fp_ok"):
                         if ro.strip() == st.session_state.reset_otp and len(rpw.strip()) >= 4:
-                            reset_user_password(st.session_state.reset_email, rpw.strip())
+                            reset_user_password(st.session_state.reset_email, rpw.strip(), role=fp_role)
                             st.session_state.reset_otp = None; st.success("Password updated! Log in above.")
                         else:
                             st.error("Invalid OTP or password too short.")
         else:
             step = st.session_state.su_step
             st.markdown(f'<div class="nn-stepper"><div class="nn-step-dot {"done" if step > 1 else "active"}">1. About You</div><div class="nn-step-dot {"done" if step > 2 else ("active" if step == 2 else "")}">2. Your DP</div><div class="nn-step-dot {"active" if step == 3 else ""}">3. Quick Verify</div></div>', unsafe_allow_html=True)
-            if step == 1:
-                role = st.selectbox("Account Type", ["Customer", "Business / Property Owner"], index=0 if st.session_state.su_role_val == "Customer" else 1)
-                sn = st.text_input("Full Name *", value=st.session_state.su_name_val)
-                sc = st.text_input("City *", value=st.session_state.su_city_val)
-                if st.button("Next: Set DP →", type="primary", use_container_width=True) and sn.strip():
-                    st.session_state.su_role_val = role; st.session_state.su_name_val = sn.strip(); st.session_state.su_city_val = sc.strip(); st.session_state.su_step = 2; st.rerun()
-            elif step == 2:
-                st.session_state.su_dp_data = render_dp_studio(st.session_state.su_dp_data, "onboard_dp")
-                c1, c2 = st.columns(2)
-                if c1.button("← Back", use_container_width=True):
-                    st.session_state.su_step = 1; st.rerun()
-                if c2.button("Next: Verify →", type="primary", use_container_width=True):
-                    st.session_state.su_step = 3; st.rerun()
-            else:
-                s_ph = st.text_input("Mobile *", placeholder="+9198XXXXXXXX", key="su3_phone")
-                s_em = st.text_input("Email *", placeholder="name@gmail.com", key="su3_email")
-                s_pw = st.text_input("Password *", type="password", key="su3_pass")
-                if "su3_ref" not in st.session_state and st.session_state.get("incoming_ref"):
-                    st.session_state["su3_ref"] = st.session_state["incoming_ref"]
-                s_ref = st.text_input("Referral Code (Optional)", placeholder="e.g. NNRAHU18", key="su3_ref")
-                if s_ref.strip():
-                    found_ref = find_referrer_by_code(s_ref)
-                    if found_ref:
-                        st.success(f"✔ Valid Referral Code by {found_ref['full_name']}! You'll get +{REFEREE_WELCOME_COINS} extra coins & they'll get +{REFERRER_BONUS_COINS:,} coins.")
+
+            with st.container(border=True):
+                if step == 1:
+                    st.markdown("#### Choose Your Account Type")
+                    st.caption("💡 Tip: Ek hi Gmail se aap **1 Customer** aur **1 Business / Property Owner** dono alag accounts bana sakte hain!")
+                    rc1, rc2 = st.columns(2)
+                    is_cust_sel = st.session_state.su_role_val == "Customer"
+                    if rc1.button("🎓 Find Stays & Services\n(Customer)", type="primary" if is_cust_sel else "secondary", use_container_width=True):
+                        st.session_state.su_role_val = "Customer"; st.rerun()
+                    if rc2.button("🏢 List My Business\n(Property / Service Owner)", type="primary" if not is_cust_sel else "secondary", use_container_width=True):
+                        st.session_state.su_role_val = "Business / Property Owner"; st.rerun()
+
+                    sn = st.text_input("Full Name *", value=st.session_state.su_name_val, placeholder="e.g. Rahul Kumar")
+                    sc = st.text_input("City / Area *", value=st.session_state.su_city_val, placeholder="e.g. Phagwara, Ranchi, Delhi")
+
+                    if st.session_state.su_role_val == "Business / Property Owner":
+                        st.markdown("##### 🏢 Business Details (Aap Kya Offer / Sale Karte Hain?)")
+                        def_idx = CATEGORIES[1:].index(st.session_state.su_biz_cat_val) if st.session_state.su_biz_cat_val in CATEGORIES[1:] else 0
+                        bcat = st.selectbox(
+                            "Select Your Business / Service Category *",
+                            CATEGORIES[1:],
+                            index=def_idx,
+                            format_func=lambda c: f"{CATEGORY_META[c][0]} {c}",
+                            key="su_bcat_sel",
+                        )
+                        spec_opts = OWNER_SPECIALTY_OPTIONS.get(bcat, ["Standard Service"])
+                        spec_idx = spec_opts.index(st.session_state.su_spec_val) if st.session_state.su_spec_val in spec_opts else 0
+                        spec = st.selectbox(f"{bcat} Specialty *", spec_opts, index=spec_idx, key="su_spec_sel")
+                        org = st.text_input(f"{bcat} Business / Property Name *", value=st.session_state.su_org_val, placeholder=f"e.g. Royal {bcat}")
                     else:
-                        st.warning("⚠️ Referral code not found.")
-                if st.button("📩 Send OTP", use_container_width=True):
-                    ok_e, msg_e = validate_real_email(s_em)
-                    if not (s_ph.strip() and s_pw.strip()):
-                        st.error("Enter mobile and password first.")
-                    elif not ok_e:
-                        st.error(msg_e)
-                    else:
-                        otp = str(random.randint(100000, 999999))
-                        st.session_state.pending_otp = otp; st.session_state.pending_otp_email = s_em.strip().lower()
-                        _, m = send_otp_to_gmail(s_em.strip().lower(), otp, st.session_state.su_name_val)
-                        st.success(m)
-                if st.session_state.get("pending_otp") and st.session_state.get("pending_otp_email") == s_em.strip().lower():
-                    ent = st.text_input("Enter 6-Digit OTP *", max_chars=6, key="su3_otp_in")
-                    if st.button("🎉 Verify & Create Profile", type="primary", use_container_width=True):
-                        if ent.strip() == st.session_state.pending_otp:
-                            ok, msg = register_user(st.session_state.su_name_val, s_em, s_ph, st.session_state.su_role_val, s_pw, city=st.session_state.su_city_val, profile_dp=st.session_state.su_dp_data)
-                            if ok:
-                                ref_ok, _ = apply_referral_reward(s_ref, s_em)
-                                if ref_ok:
-                                    st.session_state.incoming_ref = ""
-                                st.session_state.pending_otp = None; st.session_state.su_step = 1
-                                u_new = authenticate_user(s_em, s_pw)
-                                if u_new:
-                                    st.query_params["s"] = u_new["session_token"]
-                                st.rerun()
-                            else:
-                                st.error(msg)
+                        bcat = "Customer"
+                        org = st.text_input("College or Company Name (Optional)", value=st.session_state.su_org_val, placeholder="e.g. LPU / TCS")
+                        diet_opts = ["Veg & Non-Veg", "Pure Veg", "Eggetarian", "Not Applicable"]
+                        d_idx = diet_opts.index(st.session_state.su_spec_val) if st.session_state.su_spec_val in diet_opts else 0
+                        spec = st.selectbox("Dietary / Lifestyle Preference", diet_opts, index=d_idx)
+
+                    if st.button("Continue to Set DP →", type="primary", use_container_width=True):
+                        if not sn.strip() or not sc.strip():
+                            st.error("Please enter your name and city.")
+                        elif st.session_state.su_role_val == "Business / Property Owner" and not org.strip():
+                            st.error(f"Please enter your {bcat} Business / Property Name.")
                         else:
-                            st.error("Incorrect OTP.")
+                            st.session_state.su_name_val = sn.strip()
+                            st.session_state.su_city_val = sc.strip()
+                            st.session_state.su_biz_cat_val = bcat
+                            st.session_state.su_org_val = org.strip()
+                            st.session_state.su_spec_val = spec
+                            st.session_state.su_step = 2
+                            st.rerun()
+
+                elif step == 2:
+                    st.markdown(f"#### Set Your DP ({st.session_state.su_role_val})")
+                    st.session_state.su_dp_data = render_dp_studio(st.session_state.su_dp_data, "onboard_dp")
+                    c1, c2 = st.columns(2)
+                    if c1.button("← Back", use_container_width=True):
+                        st.session_state.su_step = 1; st.rerun()
+                    if c2.button("Next: Quick Verify →", type="primary", use_container_width=True):
+                        st.session_state.su_step = 3; st.rerun()
+
+                else:
+                    st.markdown(f"#### Final Step: Verify ({st.session_state.su_role_val}) & Unlock Coins")
+                    s_ph = st.text_input("WhatsApp / Mobile Number *", placeholder="+9198XXXXXXXX", key="su3_phone")
+                    s_em = st.text_input("Gmail Address *", placeholder="name@gmail.com", key="su3_email")
+                    s_pw = st.text_input("Create Password *", type="password", placeholder="Min 4 characters", key="su3_pass")
+                    if "su3_ref" not in st.session_state and st.session_state.get("incoming_ref"):
+                        st.session_state["su3_ref"] = st.session_state["incoming_ref"]
+                    s_ref = st.text_input("Referral Code (Optional)", placeholder="e.g. NNRAHU18", key="su3_ref")
+                    if s_ref.strip():
+                        found_ref = find_referrer_by_code(s_ref)
+                        if found_ref:
+                            st.success(f"✔ Valid Referral Code by {found_ref['full_name']}! You'll get +{REFEREE_WELCOME_COINS} extra coins & they'll get +{REFERRER_BONUS_COINS:,} coins.")
+                        else:
+                            st.warning("⚠️ Referral code not found.")
+
+                    if st.button("📩 Send 6-Digit Verification OTP", use_container_width=True):
+                        ok_e, msg_e = validate_real_email(s_em)
+                        if not (s_ph.strip() and s_pw.strip()):
+                            st.error("Enter mobile and password first.")
+                        elif not ok_e:
+                            st.error(msg_e)
+                        else:
+                            otp = str(random.randint(100000, 999999))
+                            st.session_state.pending_otp = otp; st.session_state.pending_otp_email = s_em.strip().lower()
+                            _, m = send_otp_to_gmail(s_em.strip().lower(), otp, st.session_state.su_name_val)
+                            st.success(m)
+
+                    if st.session_state.get("pending_otp") and st.session_state.get("pending_otp_email") == s_em.strip().lower():
+                        ent = st.text_input("Enter 6-Digit OTP *", max_chars=6, key="su3_otp_in")
+                        if st.button("🎉 Verify & Launch Profile", type="primary", use_container_width=True):
+                            if ent.strip() == st.session_state.pending_otp:
+                                ok, msg = register_user(
+                                    st.session_state.su_name_val, s_em, s_ph, st.session_state.su_role_val, s_pw,
+                                    city=st.session_state.su_city_val,
+                                    business_category=st.session_state.su_biz_cat_val,
+                                    specialty=st.session_state.su_spec_val,
+                                    organization_name=st.session_state.su_org_val,
+                                    profile_dp=st.session_state.su_dp_data,
+                                )
+                                if ok:
+                                    ref_ok, _ = apply_referral_reward(s_ref, s_em, new_user_role=st.session_state.su_role_val)
+                                    if ref_ok:
+                                        st.session_state.incoming_ref = ""
+                                    st.session_state.pending_otp = None; st.session_state.su_step = 1
+                                    u_new = authenticate_user(s_em, s_pw, role=st.session_state.su_role_val)
+                                    if u_new:
+                                        st.query_params["s"] = u_new["session_token"]
+                                    st.rerun()
+                                else:
+                                    st.error(msg)
+                            else:
+                                st.error("Incorrect OTP.")
+
+                    if st.button("← Back to DP", use_container_width=True):
+                        st.session_state.su_step = 2; st.rerun()
     else:
         is_owner = curr_user["role"] == "Business / Property Owner"
         if is_owner:
@@ -1314,7 +1347,8 @@ elif current_page == "account":
             active_sub = sub_tab if sub_tab in valid_subs else "listings"
             pending_cnt = sum(1 for b in get_owner_bookings(curr_user["email"]) if b.get("booking_status") == "Pending Verification")
             o_tabs = [("listings", "🏢 My Listings"), ("inbox", f"📥 Orders ({pending_cnt})"), ("analytics", "📊 Analytics"), ("list", "➕ Add Listing"), ("profile", "👤 Profile")]
-            st.markdown("#### Partner Business Hub")
+            st.markdown(f"#### Partner Business Hub — {curr_user.get('organization_name') or curr_user['full_name']}")
+            st.caption(f"Category: **{curr_user.get('business_category') or 'Business'}** • Specialty: **{curr_user.get('specialty') or 'Standard'}**")
             st.markdown('<div class="nn-subnav">' + "".join(f'<a href="{make_url("account", sub=k)}" target="_self" class="nn-sub-pill {"active" if active_sub == k else ""}">{lbl}</a>' for k, lbl in o_tabs) + '</div>', unsafe_allow_html=True)
         else:
             active_sub = "profile"
@@ -1384,13 +1418,14 @@ elif current_page == "account":
             st.markdown(f'<div class="nn-stepper"><div class="nn-step-dot {"done" if w_step > 1 else "active"}">1. Basics & Photos</div><div class="nn-step-dot {"done" if w_step > 2 else ("active" if w_step == 2 else "")}">2. Plans & Slots</div><div class="nn-step-dot {"active" if w_step == 3 else ""}">3. Address & UPI</div></div>', unsafe_allow_html=True)
             with st.container(border=True):
                 if w_step == 1:
-                    chosen_cat = st.selectbox("Category *", CATEGORIES[1:], index=CATEGORIES[1:].index(st.session_state.wiz_cat))
+                    default_owner_cat = curr_user.get("business_category") if curr_user.get("business_category") in CATEGORIES[1:] else st.session_state.wiz_cat
+                    chosen_cat = st.selectbox("Category *", CATEGORIES[1:], index=CATEGORIES[1:].index(default_owner_cat))
                     if chosen_cat != st.session_state.wiz_cat:
                         tpl = CATEGORY_TEMPLATES.get(chosen_cat, CATEGORY_TEMPLATES["Room"])
                         st.session_state.wiz_cat = chosen_cat; st.session_state.wiz_price = tpl["price"]; st.session_state.wiz_unit = tpl["unit"]
                         st.session_state.wiz_slots = tpl["slots"]; st.session_state.wiz_variants_txt = tpl["variants_default"]
                         st.session_state.wiz_included = tpl["included"]; st.session_state.wiz_amenities = tpl["amenities"]; st.rerun()
-                    w_title = st.text_input("Business / Property Title *", value=st.session_state.wiz_title)
+                    w_title = st.text_input("Business / Property Title *", value=st.session_state.wiz_title or curr_user.get("organization_name", ""))
                     w_files = st.file_uploader("Upload Real Photos", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True)
                     if st.button("Next: Plans & Pricing →", type="primary", use_container_width=True):
                         if not w_title.strip():
@@ -1451,7 +1486,15 @@ elif current_page == "account":
             with pt1:
                 code = get_or_create_referral_code(curr_user)
                 st.markdown(f"### {curr_user['full_name']}  •  🪙 {curr_user['reward_coins']:,} Coins  •  Code: `{code}`")
+                st.markdown(
+                    f"<span class='badge-navy'>{curr_user['role']}</span> "
+                    f"<span class='badge-gold'>{curr_user.get('business_category') or 'Customer'}</span> "
+                    f"<span class='badge-verified'>{curr_user.get('specialty') or ''}</span>",
+                    unsafe_allow_html=True,
+                )
                 st.caption(f"📍 {curr_user.get('city', 'Phagwara')}  |  📞 {curr_user['phone']}  |  📧 {curr_user['email']}")
+                if curr_user.get("organization_name"):
+                    st.write(f"🏢 **Business / College:** {curr_user['organization_name']}")
                 render_coins_milestone_card(int(curr_user.get("reward_coins", 100)))
                 c1, c2 = st.columns(2)
                 c1.link_button(f"🎁 Refer & Earn {REFERRER_BONUS_COINS:,} Coins →", make_url("refer"), use_container_width=True)
@@ -1464,10 +1507,16 @@ elif current_page == "account":
                     en = st.text_input("Full Name *", value=curr_user["full_name"])
                     ep = st.text_input("Phone *", value=curr_user["phone"])
                     ec = st.text_input("City *", value=curr_user.get("city", "Phagwara"))
-                    eo = st.text_input("College / Business", value=curr_user.get("organization_name", ""))
+                    if is_owner:
+                        ecat = st.selectbox("Business Category", CATEGORIES[1:], index=CATEGORIES[1:].index(curr_user.get("business_category")) if curr_user.get("business_category") in CATEGORIES[1:] else 0)
+                        espec = st.selectbox("Specialty", OWNER_SPECIALTY_OPTIONS.get(ecat, ["Standard Service"]))
+                    else:
+                        ecat = "Customer"
+                        espec = curr_user.get("specialty", "Veg & Non-Veg")
+                    eo = st.text_input("Business / College Name", value=curr_user.get("organization_name", ""))
                     eb = st.text_area("Bio", value=curr_user.get("bio", ""), height=70)
                     if st.form_submit_button("Save Changes", type="primary", use_container_width=True):
-                        update_user_profile(curr_user["id"], en, ep, ec, curr_user.get("business_category", ""), curr_user.get("specialty", ""), eo, eb)
+                        update_user_profile(curr_user["id"], en, ep, ec, ecat, espec, eo, eb)
                         st.success("Profile updated!"); st.rerun()
             with pt3:
                 new_dp = render_dp_studio(curr_user.get("profile_dp") or DEFAULT_AVATAR, "prof_dp")
